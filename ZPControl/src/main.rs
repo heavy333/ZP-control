@@ -8,6 +8,7 @@ mod core;
 mod diagnostics;
 mod jobs;
 mod media;
+mod replay;
 #[cfg(all(windows, feature = "installed"))]
 mod updates;
 #[cfg(windows)]

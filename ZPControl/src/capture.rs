@@ -1,6 +1,7 @@
 use crate::{
     core::{now, safe_name, uid, Core},
-    media::{command, copy_unique, run, Cancel, Temp, Tools},
+    media::{command, copy_unique, run, run_with_input, Cancel, Temp, Tools},
+    replay::{self, Buffer, Snapshot},
 };
 use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex;
@@ -438,6 +439,16 @@ fn start_video<T>(path: VideoPath, mut launch: impl FnMut(VideoPath) -> Result<T
     }
 }
 
+fn start_buffer<T>(
+    budget: Option<usize>,
+    mut launch: impl FnMut(Option<usize>) -> Result<T>,
+) -> Result<T> {
+    match launch(budget) {
+        Err(err) if budget.is_some() && err.is::<EncoderStartup>() => launch(None),
+        result => result,
+    }
+}
+
 fn graph(c: &Config, path: VideoPath) -> Result<String> {
     let (kind, id) = c
         .source
@@ -455,7 +466,7 @@ fn graph(c: &Config, path: VideoPath) -> Result<String> {
 }
 #[cfg(test)]
 fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder: &str) -> Command {
-    capture_command(tools, dir, cfg, filter, encoder, VideoPath::Cpu)
+    capture_command(tools, dir, cfg, filter, encoder, VideoPath::Cpu, false)
 }
 
 fn capture_command(
@@ -465,6 +476,7 @@ fn capture_command(
     filter: &str,
     encoder: &str,
     path: VideoPath,
+    memory: bool,
 ) -> Command {
     let mut c = command(&tools.ff);
     c.current_dir(dir)
@@ -543,6 +555,30 @@ fn capture_command(
             "4",
         ]);
     }
+    c.stdin(Stdio::piped()).stderr(Stdio::piped());
+    if memory {
+        // One video packet per finite cluster. Small or static scenes must
+        // still give us a clean cut at each keyframe. Never buffer raw frames.
+        c.args([
+            "-f",
+            "matroska",
+            "-live",
+            "1",
+            "-write_crc32",
+            "0",
+            "-cluster_time_limit",
+            "60",
+            "-cluster_size_limit",
+            "0",
+            "-max_interleave_delta",
+            "90000",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped());
+        return c;
+    }
     if cfg.replay {
         // Keep the CSV append-only while encoding. A finite FFmpeg list can
         // forget rows before prune_rows gets a chance to delete their files.
@@ -563,9 +599,7 @@ fn capture_command(
         "csv",
         "part%08d.mkv",
     ]);
-    c.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    c.stdout(Stdio::null());
     c
 }
 #[cfg(test)]
@@ -649,7 +683,60 @@ fn assemble_with_config(
     }
     cmd.arg(&tmp.0);
     run(cmd, 1800, &Cancel::default(), |_| {})?;
+    publish_capture(tools, &tmp, out, None)
+}
+
+fn save_snapshot(tools: &Tools, out: &Path, snapshot: &Snapshot, labels: &[String]) -> Result<()> {
+    let tmp = Temp(out.with_file_name(format!(".zipline-{}.mp4", uid())));
+    let mut cmd = tools.ffmpeg();
+    // A pipe is not seekable. Shift the absolute cluster clock and let the MP4
+    // edit list hide preroll while retaining the keyframe needed to decode it.
+    cmd.args([
+        "-copyts",
+        "-itsoffset",
+        &format!("-{:.3}", snapshot.start_ms as f64 / 1000.0),
+        "-f",
+        "matroska",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-n",
+    ]);
+    for (index, label) in labels.iter().enumerate() {
+        audio_metadata(&mut cmd, index, label);
+    }
+    cmd.arg(&tmp.0);
+    run_with_input(
+        cmd,
+        1800,
+        &Cancel::default(),
+        |_| {},
+        Some(&|pipe| snapshot.write_to(pipe)),
+    )?;
+    publish_capture(tools, &tmp, out, Some((labels.len(), snapshot.duration_ms)))?;
+    Ok(())
+}
+
+fn publish_capture(
+    tools: &Tools,
+    tmp: &Temp,
+    out: &Path,
+    expected: Option<(usize, u64)>,
+) -> Result<f64> {
     let info = tools.probe(&tmp.0, &Cancel::default())?;
+    if let Some((tracks, millis)) = expected {
+        ensure!(
+            info.audio.len() == tracks && (info.duration - millis as f64 / 1000.).abs() < 0.25,
+            "The saved replay was incomplete. Try again."
+        );
+    }
     ensure!(
         info.duration > 0.0 && info.video == "h264",
         "No playable frames in capture."
@@ -721,6 +808,7 @@ pub struct Capture {
     clock: Instant,
     encoder: String,
     path: VideoPath,
+    buffer: Option<Buffer>,
     stop_audio: Cancel,
     problem: Arc<Mutex<String>>,
     #[cfg(windows)]
@@ -779,9 +867,20 @@ impl Capture {
         } else {
             VideoPath::preferred(&codec)
         };
-        start_video(preferred, |path| {
-            check()?;
-            Self::start_attempt(tools, cache, cfg.clone(), filter, &codec, path, &check)
+        start_buffer(replay::budget(&cfg), |budget| {
+            start_video(preferred, |path| {
+                check()?;
+                Self::start_attempt(
+                    tools,
+                    cache,
+                    cfg.clone(),
+                    filter,
+                    &codec,
+                    path,
+                    budget,
+                    &check,
+                )
+            })
         })
     }
 
@@ -792,21 +891,29 @@ impl Capture {
         filter: Option<&str>,
         codec: &str,
         path: VideoPath,
+        budget: Option<usize>,
         check: &impl Fn() -> Result<()>,
     ) -> Result<Self> {
         #[cfg(windows)]
         let game_pid = resolve_game_pid(&cfg)?;
         let dir = cache.join(format!("capture-{}", uid()));
-        fs::create_dir(&dir)?;
-        let mut cleanup = ForgetOnError(Some(dir.clone()));
-        fs::write(
-            dir.join("mode"),
-            if cfg.replay { "replay" } else { "record" },
-        )?;
-        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
-        if !cfg.replay {
-            write_bookmarks(&dir, &[])?;
-        }
+        let mut cleanup = ForgetOnError(None);
+        let work = if budget.is_some() {
+            ensure!(cfg.replay, "Only instant replay can use a memory buffer.");
+            cache
+        } else {
+            fs::create_dir(&dir)?;
+            cleanup.0 = Some(dir.clone());
+            fs::write(
+                dir.join("mode"),
+                if cfg.replay { "replay" } else { "record" },
+            )?;
+            fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
+            if !cfg.replay {
+                write_bookmarks(&dir, &[])?;
+            }
+            &dir
+        };
         check()?;
         let epoch = Instant::now();
         let started = now();
@@ -814,7 +921,7 @@ impl Capture {
             Some(s) => s.to_owned(),
             None => graph(&cfg, path)?,
         };
-        let mut child = capture_command(tools, &dir, &cfg, &source, codec, path)
+        let mut child = capture_command(tools, work, &cfg, &source, codec, path, budget.is_some())
             .spawn()
             .context("Cannot start the capture encoder.")?;
         #[cfg(windows)]
@@ -843,6 +950,7 @@ impl Capture {
             clock: epoch,
             encoder: codec.to_owned(),
             path,
+            buffer: None,
             #[cfg(windows)]
             _job,
             stop_audio: Cancel::default(),
@@ -850,6 +958,13 @@ impl Capture {
             last_pruned: -1.,
             bookmarks: Vec::new(),
         };
+        if let Some(limit) = budget {
+            let stream = rec.child.stdout.take().context("Missing replay output.")?;
+            rec.buffer = Some(
+                Buffer::read_from(stream, rec.config.buffer_seconds, limit)
+                    .map_err(|e| EncoderStartup(e.to_string()))?,
+            );
+        }
         check()?;
         if rec.config.system || rec.config.mic {
             #[cfg(windows)]
@@ -877,7 +992,11 @@ impl Capture {
                     EncoderStartup(format!("Capture could not start. {}", rec.error())).into(),
                 );
             }
-            if rec.dir.join("part00000000.mkv").exists() {
+            let ready = match &rec.buffer {
+                Some(buffer) => buffer.ready().map_err(|e| EncoderStartup(e.to_string()))?,
+                None => rec.dir.join("part00000000.mkv").exists(),
+            };
+            if ready {
                 break;
             }
             if start.elapsed() > Duration::from_secs(8) {
@@ -908,7 +1027,7 @@ impl Capture {
         }
     }
     pub fn status(&self) -> Value {
-        json!({"automatic":self.auto_token.is_some(),"started":self.started,"config":self.config,"encoder":self.encoder,"pipeline":self.path.format(),"name":self.config.source_name,"replay":self.config.replay,"bufferSeconds":self.config.buffer_seconds,"bookmarks":self.bookmarks})
+        json!({"automatic":self.auto_token.is_some(),"started":self.started,"config":self.config,"encoder":self.encoder,"pipeline":self.path.format(),"name":self.config.source_name,"replay":self.config.replay,"buffer":if self.buffer.is_some() {"memory"} else {"disk"},"bufferSeconds":self.config.buffer_seconds,"bookmarks":self.bookmarks})
     }
     fn output(&self, folder: &Path, replay: bool) -> PathBuf {
         let game = if self.config.game.trim().is_empty() {
@@ -925,7 +1044,7 @@ impl Capture {
         ))
     }
     fn prune(&mut self) {
-        if !self.config.replay {
+        if !self.config.replay || self.buffer.is_some() {
             return;
         }
         let rows = parts(&self.dir);
@@ -993,6 +1112,12 @@ impl Capture {
             seconds <= self.config.buffer_seconds,
             "Choose a shorter replay."
         );
+        if let Some(buffer) = &self.buffer {
+            let snapshot = buffer.snapshot(seconds, self.config.fps, strict)?;
+            let out = self.output(folder, true);
+            save_snapshot(tools, &out, &snapshot, &audio_labels(&self.config))?;
+            return Ok(out);
+        }
         // Wait for the open keyframe segment so the event at the hotkey isn't lost.
         let first = retained_parts(&self.dir);
         let last_end = first.last().map(|s| s.end).unwrap_or_default();
@@ -1054,6 +1179,9 @@ impl Capture {
                 break;
             }
             thread::sleep(Duration::from_millis(80));
+        }
+        if self.buffer.is_some() {
+            return Ok(None);
         }
         if !save {
             fs::remove_dir_all(&self.dir)?;
@@ -1433,7 +1561,7 @@ mod tests {
             assert!(graph.contains("fps=120"));
             assert!(graph.contains(stage));
             assert_eq!(graph.contains("hwdownload"), enc == "libx264");
-            let cmd = capture_command(&tools, Path::new(""), &cfg, &graph, enc, path);
+            let cmd = capture_command(&tools, Path::new(""), &cfg, &graph, enc, path, false);
             let args = cmd
                 .get_args()
                 .map(|a| a.to_string_lossy())
@@ -1463,6 +1591,7 @@ mod tests {
             &video,
             "h264_nvenc",
             VideoPath::Nvenc,
+            false,
         );
         let args = cmd
             .get_args()
@@ -1902,6 +2031,151 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn only_a_failed_memory_start_retries_with_disk() -> Result<()> {
+        let mut calls = vec![];
+        let disk = start_buffer(Some(1234), |budget| {
+            calls.push(budget);
+            if budget.is_some() {
+                return Err(EncoderStartup("No pipe".into()).into());
+            }
+            Ok("disk")
+        })?;
+        assert_eq!(calls, [Some(1234), None]);
+        assert_eq!(disk, "disk");
+        let denied: Result<()> = start_buffer(Some(1234), |budget| {
+            assert!(budget.is_some());
+            bail!("The source changed.")
+        });
+        assert!(denied.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn memory_replay_preserves_both_tracks_and_frames_at_late_shortcuts() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let c = Config {
+            fps: 24,
+            mbps: 1,
+            system: true,
+            mic: true,
+            game_only: true,
+            replay: true,
+            seconds: 15,
+            buffer_seconds: 60,
+            ..Config::default()
+        };
+        // Feed silence directly into the encoder. This exercises the real pipe
+        // and AAC tracks without opening a microphone or recording the desktop.
+        let mut child = capture_command(
+            &tools,
+            d.path(),
+            &c,
+            "color=c=navy:s=96x64:r=24:d=70,format=yuv420p[v]",
+            "libx264",
+            VideoPath::Cpu,
+            true,
+        )
+        .spawn()?;
+        let mut pcm = child.stdin.take().unwrap();
+        let writer = thread::spawn(move || {
+            for _ in 0..6850 {
+                pcm.write_all(&[0; 3840])?;
+            }
+            std::io::Result::Ok(())
+        });
+        let result = child.wait_with_output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        writer.join().unwrap()?;
+        assert_eq!(fs::read_dir(d.path())?.count(), 0);
+        let b = Buffer::from_fixture(&result.stdout, c.buffer_seconds)?;
+        for seconds in [15, 30, 60] {
+            let snap = b.snapshot(seconds, c.fps, true)?;
+            assert!(snap.start_ms > 8000);
+            let out = d.path().join(format!("{seconds}.mp4"));
+            save_snapshot(&tools, &out, &snap, &audio_labels(&c))?;
+            let info = tools.probe(&out, &Cancel::default())?;
+            assert_eq!(info.audio.len(), 2);
+            assert_eq!(info.audio[0].label, "Game audio");
+            assert_eq!(info.audio[1].label, "Microphone");
+            assert!(info.audio.iter().all(|t| t.channels == 2));
+            assert!((info.duration - f64::from(seconds)).abs() < 0.08);
+            let mut probe = command(&tools.probe);
+            probe
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=nb_read_frames",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&out);
+            let count = run(probe, 20, &Cancel::default(), |_| {})?;
+            assert_eq!(
+                std::str::from_utf8(&count)?.trim().parse::<u32>()?,
+                seconds * c.fps
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_memory_replay_never_creates_segments_and_keeps_capturing() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let c = Config {
+            height: 360,
+            fps: 24,
+            mbps: 2,
+            system: false,
+            mic: false,
+            replay: true,
+            seconds: 2,
+            encoder: "libx264".into(),
+            ..Config::default()
+        };
+        let mut rec = Capture::start(
+            &tools,
+            d.path(),
+            c,
+            Some("testsrc2=size=320x180:rate=24:duration=30,realtime,format=yuv420p[v]"),
+        )?;
+        assert_eq!(rec.status()["buffer"], "memory");
+        let buffer = rec.buffer.as_ref().unwrap();
+        let start = Instant::now();
+        while buffer.snapshot(2, 24, true).is_err() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(8),
+                "No frames in memory"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let pinned = buffer.snapshot(2, 24, true)?;
+        assert!(!rec.dir.exists());
+        assert_eq!(fs::read_dir(d.path())?.count(), 0);
+        let saved = rec.replay(&tools, d.path())?;
+        let meta = tools.probe(&saved, &Cancel::default())?;
+        assert!(
+            (meta.duration - 2.0).abs() < 0.06,
+            "duration {}",
+            meta.duration
+        );
+        assert!(rec.child.try_wait()?.is_none());
+        assert!(rec.close(&tools, d.path(), false)?.is_none());
+        let again = d.path().join("Saved after stop.mp4");
+        save_snapshot(&tools, &again, &pinned, &[])?;
+        assert_eq!(fs::read_dir(d.path())?.count(), 2);
+        Ok(())
+    }
+    #[test]
     fn live_replay_uses_the_open_segment_and_continues() -> Result<()> {
         let d = tempfile::tempdir()?;
         let tools = Tools::from_dir(Path::new(""));
@@ -1916,12 +2190,20 @@ mod tests {
             encoder: "libx264".into(),
             ..Config::default()
         };
-        let mut rec = Capture::start(
+        let mut rec = Capture::start_attempt(
             &tools,
             d.path(),
-            c,
+            Config {
+                buffer_seconds: c.seconds,
+                ..c
+            },
             Some("testsrc2=size=320x180:rate=24:duration=30,realtime,format=yuv420p[v]"),
+            "libx264",
+            VideoPath::Cpu,
+            None,
+            &|| Ok(()),
         )?;
+        assert!(rec.buffer.is_none());
         let temp = rec.dir.clone();
         let clock = Instant::now();
         while parts(&temp).is_empty() {

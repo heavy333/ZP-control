@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
@@ -57,14 +57,28 @@ impl Drop for Temp {
     }
 }
 pub fn run(
-    mut cmd: Command,
+    cmd: Command,
     timeout: u64,
     cancel: &Cancel,
     progress: impl Fn(f64) + Send + Sync,
 ) -> Result<Vec<u8>> {
+    run_with_input(cmd, timeout, cancel, progress, None)
+}
+
+pub fn run_with_input(
+    mut cmd: Command,
+    timeout: u64,
+    cancel: &Cancel,
+    progress: impl Fn(f64) + Send + Sync,
+    input: Option<&(dyn Fn(&mut ChildStdin) -> std::io::Result<()> + Sync)>,
+) -> Result<Vec<u8>> {
     cancelled(cancel)?;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -74,7 +88,12 @@ pub fn run(
     let start = Instant::now();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
-    let (status, out, err) = thread::scope(|s| -> Result<_> {
+    let (status, out, err, written) = thread::scope(|s| -> Result<_> {
+        // Keep timeout and cancellation live if the muxer stops consuming input.
+        let writer = input.map(|feed| {
+            let mut pipe = child.stdin.take().unwrap();
+            s.spawn(move || feed(&mut pipe))
+        });
         let logs = s.spawn(move || {
             let mut data = Vec::new();
             let _ = stderr.take(131072).read_to_end(&mut data);
@@ -115,6 +134,10 @@ pub fn run(
             status,
             reader.join().unwrap_or_default(),
             logs.join().unwrap_or_default(),
+            writer.map(|w| {
+                w.join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("Replay writer stopped.")))
+            }),
         ))
     })?;
     if !status.success() {
@@ -123,6 +146,9 @@ pub fn run(
             "Media tool failed. {}",
             text.trim().chars().take(420).collect::<String>()
         )
+    }
+    if let Some(result) = written {
+        result.context("Couldn't finish writing the replay.")?;
     }
     Ok(out)
 }
