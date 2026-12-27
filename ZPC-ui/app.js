@@ -5041,19 +5041,13 @@ function startupProgress({ phase, version, percent }) {
       <img src="/mark.svg" width="60" height="60" alt="">
       <h2 id="startupTitle" tabindex="-1" autofocus>ZP control</h2>
       <p role="status"></p>
-      <progress max="100" aria-label="Update progress"></progress>
-      <button type="button" class="ghost">Open current version</button>`;
+      <progress max="100" aria-label="Update progress"></progress>`;
     panel.oncancel = (e) => e.preventDefault();
-    panel.querySelector("button").onclick = () => {
-      window.ipc.postMessage(JSON.stringify({ id: 0, op: "skipUpdate" }));
-    };
     document.body.append(panel);
     panel.showModal();
   }
   const meter = panel.querySelector("progress");
   const label = panel.querySelector("p");
-  const skip = panel.querySelector("button");
-  skip.hidden = phase === "install";
   if (phase === "download") {
     meter.value = percent;
     label.textContent = `Downloading ${version} · ${percent}%`;

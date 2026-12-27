@@ -293,8 +293,19 @@ async function start() {
     return { ...r, id: a.id };
   });
   await client.addInitScript(() => {
+    // Hold the initial model reply just as the installed app does during a check.
+    let first = true;
     window.chrome.webview = {
-      postMessage: (s) => window.relay(s).then((v) => window.receiveZipline("reply", v)),
+      postMessage: (s) => {
+        const send = () => window.relay(s).then((v) => window.receiveZipline("reply", v));
+        if (first && JSON.parse(s).op === "model") {
+          first = false;
+          window.completeCheck = send;
+          window.receiveZipline("startupProgress", { phase: "check" });
+          return;
+        }
+        return send();
+      },
     };
     Object.defineProperty(window, "ipc", {
       value: Object.freeze({ postMessage: (s) => window.chrome.webview.postMessage(s) }),
@@ -303,6 +314,19 @@ async function start() {
   await client.goto("http://zipline.localhost/");
   const page = client;
   const $ = (s) => page.locator(s);
+  const progress = $("#startupUpdate:modal");
+  await progress.waitFor();
+  assert.match(await progress.innerText(), /Checking for updates/);
+  assert.equal(await progress.locator("button, a").count(), 0);
+  await page.evaluate(() => window.receiveZipline("startupProgress", {
+    phase: "download", version: "1.2.3", percent: 64,
+  }));
+  assert.match(await progress.innerText(), /1\.2\.3.*64%/);
+  assert.equal(await progress.locator("button, a").count(), 0);
+  await page.keyboard.press("Escape");
+  assert(await progress.isVisible(), "A pending download keeps the startup screen open");
+  await page.evaluate(() => window.completeCheck());
+  await $("#startupUpdate").waitFor({ state: "detached" });
   const button = (act, root = "") => $(root + ' [data-act="' + act + '"]').first();
   const snap = async (n) => {
     await page.evaluate(() => document.fonts.ready);

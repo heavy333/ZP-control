@@ -837,11 +837,6 @@ fn webview(
             let Ok(msg)=serde_json::from_str::<Value>(request.body())else{return};
             let Some(id)=msg["id"].as_u64()else{return};
             let Some(op)=msg["op"].as_str().map(str::to_string)else{return};
-            #[cfg(feature = "installed")]
-            if op=="skipUpdate" {
-                (core.event)("skipUpdate", Value::Null);
-                return;
-            }
             // Preserve focus/blur ordering. Only the event loop owns the hotkey manager.
             if op=="shortcutCapture" {
                 (core.event)("shortcutCapture",json!({"id":id,"active":msg["value"]["active"]==true}));
@@ -1215,7 +1210,7 @@ pub fn start() -> Result<()> {
             }
             Event::UserEvent((topic,value))=>match topic.as_str(){
                 #[cfg(feature = "installed")]
-                "startupFinished"|"skipUpdate"=>{
+                "startupFinished"=>{
                     if !ready && startup.finish(&core, &exe, &value) {
                         core.closing.store(true, Ordering::Release);
                         *control=ControlFlow::Exit;

@@ -16,10 +16,7 @@ use std::{
     },
     path::Path,
     process::Command,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     thread,
     time::Duration,
 };
@@ -249,10 +246,8 @@ fn download(
     publish_file(path, |file| manifest.copy_verified(input, file, active))
 }
 
-fn check(core: &Core, dir: &Path, canceled: &AtomicBool) -> Result<bool> {
-    let active = || {
-        !canceled.load(Ordering::Acquire) && !core.closing.load(Ordering::Acquire) && enabled(core)
-    };
+fn check(core: &Core, dir: &Path) -> Result<bool> {
+    let active = || !core.closing.load(Ordering::Acquire) && enabled(core);
     ensure!(active(), "Update canceled");
     let client = client()?;
     let response = client
@@ -325,7 +320,6 @@ fn can_apply(core: &Core) -> bool {
 pub struct Startup {
     checked: bool,
     waiting: Option<Value>,
-    canceled: Arc<AtomicBool>,
 }
 
 impl Startup {
@@ -348,14 +342,13 @@ impl Startup {
         }
         self.waiting = Some(reply.clone());
         let core = core.clone();
-        let canceled = self.canceled.clone();
         (core.event)("startupProgress", json!({"phase":"check"}));
         thread::spawn(move || {
             if pending(&dir).is_err() {
                 clean(&dir);
             }
-            let result = check(&core, &dir, &canceled);
-            if canceled.load(Ordering::Acquire) {
+            let result = check(&core, &dir);
+            if core.closing.load(Ordering::Acquire) {
                 return;
             }
             let message = match result {
@@ -373,23 +366,21 @@ impl Startup {
         true
     }
 
-    // Only the native check can request installation. Skip always opens the current
-    // version immediately, even when the network worker is blocked on a slow server.
+    // Keep the library and capture workers gated until the native check finishes.
     pub fn finish(&mut self, core: &Core, exe: &Path, result: &Value) -> bool {
+        let installing = result["install"] == true;
+        let message = result["status"].as_str();
+        if !installing && message.is_none() {
+            return false;
+        }
         let Some(reply) = self.waiting.take() else {
             return false;
         };
-        self.canceled.store(true, Ordering::Release);
-        let status = if result["install"] == true {
-            if install(core, exe).is_ok() {
-                return true;
-            }
-            "Couldn’t start the update. ZP control will try again on the next launch."
-        } else {
-            result["status"]
-                .as_str()
-                .unwrap_or("Update skipped. ZP control will check on the next launch.")
-        };
+        if installing && install(core, exe).is_ok() {
+            return true;
+        }
+        let status = message
+            .unwrap_or("Couldn’t start the update. ZP control will try again on the next launch.");
         (core.event)("updateStatus", json!(status));
         (core.event)("reply", reply);
         false
@@ -568,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn skipping_launch_releases_the_library_only_once_and_ignores_late_results() -> Result<()> {
+    fn startup_waits_for_the_native_result_and_releases_the_library_only_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = sent.clone();
@@ -582,11 +573,12 @@ mod tests {
         let mut startup = Startup {
             checked: true,
             waiting: Some(reply.clone()),
-            ..Default::default()
         };
         assert!(startup.begin(&core, dir.path(), &reply));
         assert!(!startup.finish(&core, dir.path(), &Value::Null));
-        assert!(startup.canceled.load(Ordering::Acquire));
+        assert!(sent.lock().is_empty());
+        assert!(startup.begin(&core, dir.path(), &reply));
+        assert!(!startup.finish(&core, dir.path(), &json!({"status":"Up to date"})));
         assert!(!startup.finish(&core, dir.path(), &json!({"install":true})));
         assert!(!startup.begin(&core, dir.path(), &reply));
         let sent = sent.lock();
@@ -596,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_or_disabled_check_never_opens_a_connection() -> Result<()> {
+    fn closing_or_disabled_checks_never_open_a_connection() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let core = Core::new(
             dir.path().join("data"),
@@ -604,17 +596,15 @@ mod tests {
             crate::media::Tools::from_dir(Path::new("")),
             Arc::new(|_, _| {}),
         )?;
+        core.closing.store(true, Ordering::Release);
         assert_eq!(
-            check(&core, dir.path(), &AtomicBool::new(true))
-                .unwrap_err()
-                .to_string(),
+            check(&core, dir.path()).unwrap_err().to_string(),
             "Update canceled"
         );
+        core.closing.store(false, Ordering::Release);
         core.data.lock().settings["autoUpdate"] = json!(false);
         assert_eq!(
-            check(&core, dir.path(), &AtomicBool::new(false))
-                .unwrap_err()
-                .to_string(),
+            check(&core, dir.path()).unwrap_err().to_string(),
             "Update canceled"
         );
         Ok(())

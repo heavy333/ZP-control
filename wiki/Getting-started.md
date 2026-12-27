@@ -13,7 +13,7 @@ Both editions use the same local library and preferences in `%LOCALAPPDATA%\Zipl
 
 The installed edition checks [GitHub Releases](https://github.com/heavy333/ZP-control/releases/latest) once each time the app starts. Restoring the window from the system tray reuses the result. The check sends an ordinary request with the app version. It does not send your server address, access token or clips. The app verifies the release signature, version, file size and SHA-256 before applying an update. Nothing forces a recording or transfer to stop.
 
-Check **Settings > Windows > About** to see your edition and update status. Turn off **Automatic updates** and save to opt out. When an update is available, ZP control downloads it, verifies it, installs it immediately and restarts. Recording and transfers start after this check. If you need the current version right away, choose **Open current version** while the app checks or downloads. If GitHub is unavailable, the current version opens automatically.
+Check **Settings > Windows > About** to see your edition and update status. Turn off **Automatic updates** and save to opt out. When an update is available, ZP control downloads it, verifies it, installs it immediately and restarts. Recording and transfers start after this check. If GitHub is unavailable, the current version opens automatically.
 
 The portable edition never checks for updates. To update manually, quit the app and extract the latest ZIP into a fresh folder.
 

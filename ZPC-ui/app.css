@@ -5155,7 +5155,3 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
   height: 5px;
   accent-color: var(--accent);
 }
-#startupUpdate button {
-  color: var(--light);
-  font-size: 12px;
-}
