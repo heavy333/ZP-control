@@ -395,6 +395,20 @@ fn validate_audio_route(system: bool, game_pid: Option<u32>) -> Result<()> {
     }
 }
 
+// A device may take longer to open than its partner. Count startup time once
+// for all inputs and fill the gap before the first common PCM sample.
+fn startup_silence(out: &mut impl Write, tracks: usize, delay: Duration) -> std::io::Result<()> {
+    let frames = (delay.min(Duration::from_secs(8)).as_micros() * 48000 / 1_000_000) as usize;
+    let mut remaining = frames * 4 * tracks;
+    let zero = [0u8; 3840];
+    while remaining > 0 {
+        let n = remaining.min(zero.len());
+        out.write_all(&zero[..n])?;
+        remaining -= n;
+    }
+    Ok(())
+}
+
 // A bounded, clocked PCM stream keeps a silent desktop in sync with the mic.
 // CPAL streams remain on the thread that opened them.
 pub fn feed(
@@ -406,6 +420,7 @@ pub fn feed(
     game_pid: Option<u32>,
     mic_device: String,
     output_device: String,
+    epoch: Instant,
 ) -> Result<()> {
     validate_audio_route(system, game_pid)?;
     let (ready, rx) = std::sync::mpsc::sync_channel(1);
@@ -433,11 +448,25 @@ pub fn feed(
                 }
             }
         }
+        // Discard input collected while a second device was still opening.
+        for input in &inputs {
+            if let Source::Process(process) = &input.source {
+                if let Err(e) = process.poll(&input.queue) {
+                    let _ = ready.send(Err(e.to_string()));
+                    return;
+                }
+            }
+            input.queue.lock().clear();
+        }
+        let synchronized = Instant::now();
         let _ = ready.send(Ok(()));
+        if startup_silence(&mut pipe, inputs.len(), synchronized.duration_since(epoch)).is_err() {
+            return;
+        }
         let mut pcm = vec![[[0_i16; 2]; 480]; inputs.len()];
         let mut raw = Vec::with_capacity(480 * 4 * inputs.len());
         let tick = Duration::from_millis(10);
-        let mut next = Instant::now() + Duration::from_millis(35);
+        let mut next = synchronized + Duration::from_millis(35);
         while !stop.load(Ordering::Acquire) {
             let t = Instant::now();
             if next > t {
@@ -479,6 +508,22 @@ pub fn feed(
 #[cfg(test)]
 mod tests {
     use super::{exact_device, selectable_names, validate_audio_route};
+
+    #[test]
+    fn padding_matches_the_number_of_pcm_channels_and_stays_bounded() {
+        for (tracks, millis, bytes) in [
+            (1, 0, 0),
+            (1, 35, 6720),
+            (2, 137, 52608),
+            (2, 30000, 3072000),
+        ] {
+            let mut out = Vec::new();
+            super::startup_silence(&mut out, tracks, std::time::Duration::from_millis(millis))
+                .unwrap();
+            assert_eq!(out.len(), bytes);
+            assert!(out.iter().all(|sample| *sample == 0));
+        }
+    }
 
     #[test]
     fn zero_pid_cannot_select_system_loopback() {

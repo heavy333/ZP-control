@@ -398,16 +398,24 @@ impl VideoPath {
         }
     }
 
-    fn filters(self, fps: u32) -> String {
+    fn filters(self, fps: u32, audio_epoch: Option<u64>) -> String {
+        // Windows Graphics Capture starts its clock at the first texture. The
+        // raw audio input can already contain hundreds of milliseconds by then.
+        // Align once at startup and preserve the original frame intervals.
+        let rate = if let Some(ms) = audio_epoch {
+            format!("setpts='PTS+clip(RTCSTART/1000000-{ms}/1000,0,8)/TB',fps={fps}:start_time=0")
+        } else {
+            format!("fps={fps}")
+        };
         match self {
-            Self::Cpu => format!("hwdownload,format=bgra,fps={fps},format=yuv420p"),
+            Self::Cpu => format!("hwdownload,format=bgra,{rate},format=yuv420p"),
             // gfxcapture scales to the requested dimensions on the GPU. Feed its
             // BGRA textures directly to the encoder. Avoid carrying an RGB/full
             // range tag into the limited-range YUV stream produced by NVENC.
-            Self::Nvenc | Self::Amf => format!("fps={fps},setparams=range=limited:colorspace=bt470bg"),
+            Self::Nvenc | Self::Amf => format!("{rate},setparams=range=limited:colorspace=bt470bg"),
             // Direct mapping fails explicitly on unsupported adapters. The QSV
             // video processor converts the mapped RGB texture to NV12.
-            Self::QuickSync => format!("fps={fps},hwmap=derive_device=qsv:mode=read+direct,format=qsv,vpp_qsv=format=nv12,setparams=range=limited:colorspace=bt470bg"),
+            Self::QuickSync => format!("{rate},hwmap=derive_device=qsv:mode=read+direct,format=qsv,vpp_qsv=format=nv12,setparams=range=limited:colorspace=bt470bg"),
         }
     }
 }
@@ -443,7 +451,7 @@ fn graph(c: &Config, path: VideoPath) -> Result<String> {
     );
     let w = c.height * 16 / 9;
     Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},{}[v]",
-        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps)))
+        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps,(c.system || c.mic).then(now))))
 }
 #[cfg(test)]
 fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder: &str) -> Command {
@@ -461,7 +469,6 @@ fn capture_command(
     let mut c = command(&tools.ff);
     c.current_dir(dir)
         .args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
-    let mut graph = filter.to_string();
     let both = cfg.system && cfg.mic;
     if cfg.system || cfg.mic {
         c.args([
@@ -478,11 +485,14 @@ fn capture_command(
             "-i",
             "pipe:0",
         ]);
-        if both {
-            graph.push_str(";[0:a]asplit=2[sys][mic];[sys]pan=stereo|c0=c0|c1=c1[desk];[mic]pan=stereo|c0=c2|c1=c3[voice]")
-        }
     }
-    c.arg("-filter_complex").arg(graph).args(["-map", "[v]"]);
+    // Raw audio arrives in bursts. Give the capture source its own graph so
+    // audio reads cannot stall the frame scheduler.
+    c.args(["-filter_complex", filter]);
+    if both {
+        c.args(["-filter_complex","[0:a]asplit=2[sys][mic];[sys]pan=stereo|c0=c0|c1=c1[desk];[mic]pan=stereo|c0=c2|c1=c3[voice]"]);
+    }
+    c.args(["-map", "[v]"]);
     // Matroska displays title, but MP4 needs handler_name after remuxing.
     let mut add_audio = |index: usize, input: &str, label: &str| {
         c.args(["-map", input]);
@@ -771,11 +781,7 @@ impl Capture {
         };
         start_video(preferred, |path| {
             check()?;
-            let source = match filter {
-                Some(s) => s.to_owned(),
-                None => graph(&cfg, path)?,
-            };
-            Self::start_attempt(tools, cache, cfg.clone(), &source, &codec, path, &check)
+            Self::start_attempt(tools, cache, cfg.clone(), filter, &codec, path, &check)
         })
     }
 
@@ -783,7 +789,7 @@ impl Capture {
         tools: &Tools,
         cache: &Path,
         cfg: Config,
-        source: &str,
+        filter: Option<&str>,
         codec: &str,
         path: VideoPath,
         check: &impl Fn() -> Result<()>,
@@ -802,7 +808,13 @@ impl Capture {
             write_bookmarks(&dir, &[])?;
         }
         check()?;
-        let mut child = capture_command(tools, &dir, &cfg, source, codec, path)
+        let epoch = Instant::now();
+        let started = now();
+        let source = match filter {
+            Some(s) => s.to_owned(),
+            None => graph(&cfg, path)?,
+        };
+        let mut child = capture_command(tools, &dir, &cfg, &source, codec, path)
             .spawn()
             .context("Cannot start the capture encoder.")?;
         #[cfg(windows)]
@@ -827,8 +839,8 @@ impl Capture {
             child,
             dir,
             config: cfg,
-            started: now(),
-            clock: Instant::now(),
+            started,
+            clock: epoch,
             encoder: codec.to_owned(),
             path,
             #[cfg(windows)]
@@ -850,6 +862,7 @@ impl Capture {
                 game_pid,
                 rec.config.mic_device.clone(),
                 rec.config.output_device.clone(),
+                epoch,
             )?;
             #[cfg(not(windows))]
             bail!("WASAPI requires Windows.");
@@ -877,8 +890,12 @@ impl Capture {
             thread::sleep(Duration::from_millis(60));
         }
         check()?;
-        rec.started = now();
-        rec.clock = Instant::now();
+        // The aligned stream includes the device startup interval. Bookmarks
+        // must use that same origin, even when the first packets arrive late.
+        if !(rec.config.system || rec.config.mic) {
+            rec.started = now();
+            rec.clock = Instant::now();
+        }
         cleanup.0 = None;
         Ok(rec)
     }
@@ -1425,6 +1442,45 @@ mod tests {
             assert!(args.windows(2).any(|p| p == ["-c:v", enc]));
             assert!(args.windows(2).any(|p| p == ["-g", "240"]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn audio_and_video_share_an_epoch_but_use_independent_filter_graphs() -> Result<()> {
+        let cfg = Config {
+            source: "hmonitor:9".into(),
+            system: true,
+            mic: true,
+            ..Config::default()
+        };
+        let video = graph(&cfg, VideoPath::Nvenc)?;
+        assert!(video.contains("RTCSTART/1000000-"));
+        assert!(video.contains("fps=60:start_time=0"));
+        let cmd = capture_command(
+            &Tools::from_dir(Path::new("")),
+            Path::new(""),
+            &cfg,
+            &video,
+            "h264_nvenc",
+            VideoPath::Nvenc,
+        );
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>();
+        let graphs: Vec<_> = args
+            .windows(2)
+            .filter(|p| p[0] == "-filter_complex")
+            .collect();
+        assert_eq!(graphs.len(), 2);
+        assert!(graphs[0][1].contains("gfxcapture") && !graphs[0][1].contains("asplit"));
+        assert!(graphs[1][1].contains("asplit"));
+        let silent = Config {
+            system: false,
+            mic: false,
+            ..cfg
+        };
+        assert!(!graph(&silent, VideoPath::Nvenc)?.contains("RTCSTART"));
         Ok(())
     }
 
