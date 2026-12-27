@@ -1,13 +1,25 @@
 # Getting started
 
-## Install or update
+## Choose a download
 
-1. On the [releases page](https://github.com/HelpMePleasepls/ZP-control/releases/latest), choose **ZP-control-Windows-x64.zip** under Assets. The source archives contain the code.
-2. If you already use ZP control, let recordings and transfers finish. Choose **Quit** in the tray.
-3. Extract the entire ZIP into a folder you can write to. Keep `WebView2Loader.dll` and the `media` folder beside `ZP control.exe`.
-4. Open `ZP control.exe`. No installer is needed. The executable is unsigned.
+If you already use ZP control, let recordings and transfers finish. Choose **Quit** in the tray before switching editions.
 
-The app keeps your settings in `%LOCALAPPDATA%\Zipline Desktop`. Keep this folder when updating.
+- **[Windows installer](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Setup.exe)** adds ZP control to your Start menu and checks for updates automatically. Setup installs for your Windows account.
+- **[Portable ZIP](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip)** runs without installation. Extract the complete folder, then open `ZP control.exe`. Keep `WebView2Loader.dll` and the `media` folder next to it.
+
+Both editions use the same local library and preferences in `%LOCALAPPDATA%\Zipline Desktop` on this PC. Switching editions keeps your settings and clips. Windows may show an unknown publisher warning on first launch because the downloads do not have a Windows publisher certificate.
+
+## Updates
+
+The installed edition checks [GitHub Releases](https://github.com/heavy333/ZP-control/releases/latest) once each time the app starts. Restoring the window from the system tray reuses the result. The check sends an ordinary request with the app version. It does not send your server address, access token or clips. The app verifies the release signature, version, file size and SHA-256 before applying an update. Nothing forces a recording or transfer to stop.
+
+Check **Settings > Windows > About** to see your edition and update status. Turn off **Automatic updates** and save to opt out. When an update is ready, choose **Quit** from the tray to install it in the background. Closing the window keeps the app running if **Close to the system tray** is on. The next launch uses the new version.
+
+The portable edition never checks for updates. To update manually, quit the app and extract the latest ZIP into a fresh folder.
+
+## Uninstall
+
+Quit from the tray. For the installed edition, use **Windows Settings > Apps > Installed apps**. For the portable edition, turn off the File Explorer integration in **Settings > Windows** before quitting, then remove the extracted program folder. Both options leave your recordings and local library in place.
 
 ## Save a first clip
 

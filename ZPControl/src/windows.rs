@@ -1012,6 +1012,8 @@ pub fn start() -> Result<()> {
             _ => bail!("Cannot open the local library. {e}"),
         }
     }
+    #[cfg(feature = "installed")]
+    let running_guard = crate::updates::running_guard()?;
     let mut context = WebContext::new(Some(home.join("WebView2")));
     let event_loop = EventLoopBuilder::<(String, Value)>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1105,6 +1107,8 @@ pub fn start() -> Result<()> {
     let mut replay_monitor = None;
     event_loop.run(move|event,_,control|{
         let _keep=(&file,&context);
+        #[cfg(feature = "installed")]
+        let _running = &running_guard;
         let now = Instant::now();
         let lost_focus = matches!(&event, Event::WindowEvent {
             event: WindowEvent::Focused(false) | WindowEvent::CloseRequested, ..
@@ -1132,9 +1136,11 @@ pub fn start() -> Result<()> {
                 "reply"=>{
                     deliver(&view,"reply",&value);
                     if !ready&&value["data"]["library"].is_array(){
+                        #[cfg(feature = "installed")]
+                        crate::updates::start(core.clone(), &exe);
                         ready=true;poll_inbox(&core);replay_monitor=Some(poll_replay_offers(&core));
                         if let Some(paths)=files.take().filter(|v|!v.is_empty()){let app=core.clone();thread::spawn(move||pick(&app,paths));}
-                        if !core.tools.ff.exists()||!core.tools.probe.exists(){core.note("The media folder is missing. Extract the complete Windows ZIP.");}
+                        if !core.tools.ff.exists()||!core.tools.probe.exists(){core.note("The media folder is missing. Run Setup again or extract the complete ZIP.");}
                     }
                 }
                 "shortcutCapture"=>{
@@ -1215,6 +1221,8 @@ pub fn start() -> Result<()> {
                     core.closing.store(false,Ordering::Release);
                 }
                 "exit"=>{
+                    #[cfg(feature = "installed")]
+                    let _ = crate::updates::on_quit(&core, &exe);
                     *control=ControlFlow::Exit;
                 }
                 "action"=>{

@@ -1,6 +1,6 @@
 ## Windows x64
 
-Download **ZP-control-Windows-x64.zip** and extract the entire folder. See [getting started](https://github.com/HelpMePleasepls/ZP-control/blob/main/wiki/Getting-started.md) for setup.
+Run **ZP-control-Setup.exe** for automatic updates or extract **ZP-control-Windows-x64.zip** for manual updates. See [getting started](https://github.com/heavy333/ZP-control/blob/main/wiki/Getting-started.md) for setup.
 
 ## Changes
 
@@ -8,4 +8,4 @@ Download **ZP-control-Windows-x64.zip** and extract the entire folder. See [gett
 
 ## Verification
 
-<!-- Include the ZIP checksum, the matching FFmpeg source and any known limitations. -->
+<!-- Link SHA256SUMS.txt, update.json, the matching FFmpeg source and any known limitations. -->

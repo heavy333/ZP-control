@@ -1,12 +1,15 @@
 [package]
 name = "zipline-desktop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 build = "build.rs"
 license = "MIT"
-repository = "https://github.com/HelpMePleasepls/ZP-control"
+repository = "https://github.com/heavy333/ZP-control"
 description = "Capture, organize and share using your Zipline server"
+
+[features]
+installed = ["dep:ring"]
 
 [dependencies]
 anyhow = "1"
@@ -26,6 +29,7 @@ parking_lot = "0.12"
 reqwest = {version = "0.12", default-features = false, features = ["rustls-tls"]}
 
 [target.'cfg(windows)'.dependencies]
+ring = {version = "0.17.14", optional = true}
 reqwest = {version = "0.12", default-features = false, features = ["native-tls"]}
 wry = "0.58"
 tao = "0.38"

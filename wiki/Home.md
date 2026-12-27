@@ -1,6 +1,6 @@
 # ZP control wiki
 
-[Download the latest Windows build](https://github.com/HelpMePleasepls/ZP-control/releases/latest) or [build it yourself](Building.md).
+[Download the latest Windows build](https://github.com/heavy333/ZP-control/releases/latest) or [build it yourself](Building.md).
 
 | Guide | What it covers |
 | --- | --- |
@@ -10,6 +10,7 @@
 | [Sharing](Sharing.md) | Zipline accounts, queued uploads and local cleanup |
 | [Troubleshooting](Troubleshooting.md) | Missing audio, capture problems and failed transfers |
 | [Building](Building.md) | Windows builds and developer tests |
+| [Releasing](Releasing.md) | Release files, signatures and verification |
 | [Third-party notices](Third-party.md) | Component licenses, versions and source links |
 
-[Report a bug](https://github.com/HelpMePleasepls/ZP-control/issues/new/choose) · [Contributing](../.github/CONTRIBUTING.md) · [Security](../.github/SECURITY.md)
+[Report a bug](https://github.com/heavy333/ZP-control/issues/new/choose) · [Contributing](../.github/CONTRIBUTING.md) · [Security](../.github/SECURITY.md)

@@ -951,6 +951,19 @@ async function start() {
   await nav("settings");
   await snap("settings");
   await $('[data-act="section"][data-id="system"]').click();
+  assert.equal(await $("#autoUpdate").count(), 0, "Portable builds cannot enable updates");
+  assert.match(await $(".aboutRow").innerText(), /Portable/);
+  await page.evaluate(() => {
+    S.installedBuild = true;
+    settings();
+    window.receiveZipline("updateStatus", "Test update ready");
+  });
+  assert(await $("#autoUpdate").isChecked(), "Installed builds default to automatic updates");
+  assert.equal(await $("#updateStatus").innerText(), "Test update ready");
+  await $("#autoUpdate").uncheck();
+  await button("saveSettings").click();
+  await page.waitForFunction(() => S.settings.autoUpdate === false);
+  assert.equal(await $("#autoUpdate").count(), 0, "The portable bridge still reports its actual edition");
   assert(await $("#replaySound").isChecked(), "Replay sound defaults to on");
   await $("#replaySound").uncheck();
   await button("saveSettings").click();

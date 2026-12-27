@@ -3632,7 +3632,11 @@ function settings() {
       ) +
       toolsSection(
         "About",
-        `<div class="aboutRow"><img alt="" src="/mark.svg" width="38"><div><h3>ZP control · ${esc(S.version)}</h3><p>Rust · WebView2 · FFmpeg</p></div></div>`,
+        `<div class="aboutRow"><img alt="" src="/mark.svg" width="38"><div><h3>ZP control · ${esc(S.version)}</h3><p>${S.installedBuild ? "Installed" : "Portable"} · Windows x64</p></div></div>
+        ${S.installedBuild
+          ? `<div class="settingsRows">${check("autoUpdate", st.autoUpdate !== false, "Automatic updates", "Check GitHub at startup. Download signed updates and install them when you quit.")}</div>
+            <p class="help" id="updateStatus" role="status">${st.autoUpdate === false ? "Automatic updates are off." : esc(updateStatus || "Waiting to check for updates…")}</p>`
+          : `<p class="help">To update, quit ZP control and extract the latest portable ZIP from GitHub.</p>`}`,
       );
   }
   $("#page").innerHTML = `<div class="toolsView settingsView">${pageTitle("Settings")}${bar}<div class="col settingsBody">${html}${sectionTab === "account" ? "" : `<div class="row settingsSaveRow"><div class="spacer"></div>${btn("saveSettings", "Save settings", "check", "primary")}</div>`}</div></div>`;
@@ -3658,8 +3662,10 @@ async function saveSettings() {
     updates.watch = $("#watch").value;
     updates.hover = $("#hover").checked;
   }
-  if (sectionTab === "system")
+  if (sectionTab === "system") {
     for (const key of ["tray", "notify", "replaySound", "replayHud", "context"]) updates[key] = $("#" + key).checked;
+    if (S.installedBuild) updates.autoUpdate = $("#autoUpdate").checked;
+  }
   if (sectionTab === "shortcuts") {
     endShortcut();
     const assigned = new Map();
@@ -3680,7 +3686,9 @@ async function saveSettings() {
       chunk: +$("#chunk").value,
       copy: $("#copyMode").value,
     });
+  const justEnabled = updates.autoUpdate && !S.settings.autoUpdate;
   S = await call("settings", updates);
+  if (justEnabled) updateStatus = "ZP control will check on the next launch.";
   renderShell();
   settings();
   toast("Settings saved");
@@ -4993,7 +5001,14 @@ function refreshCloudAfterUpload() {
   if (dialog.open) dialog.addEventListener("close", refreshCloudAfterModal, { once: true });
   else go(loadCloud);
 }
+let updateStatus = "";
 function receive(kind, v) {
+  if (kind === "updateStatus") {
+    updateStatus = v;
+    const label = $("#updateStatus");
+    if (label && S?.settings.autoUpdate !== false) label.textContent = updateStatus;
+    return;
+  }
   if (kind === "reply") {
     const p = pending.get(v.id);
     pending.delete(v.id);

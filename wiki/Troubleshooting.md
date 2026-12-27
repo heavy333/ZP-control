@@ -2,7 +2,7 @@
 
 ## The app will not open
 
-Extract the complete Windows ZIP. Make sure `ZP control.exe`, `WebView2Loader.dll` and the `media` folder are together. Install or repair the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if necessary. Check the system tray for another running copy.
+Run Setup again or extract the complete portable ZIP. Make sure `ZP control.exe`, `WebView2Loader.dll` and the `media` folder are together. Install or repair the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if necessary. Check the system tray for another running copy.
 
 From PowerShell in the extracted folder, run the offline check.
 
@@ -11,6 +11,12 @@ From PowerShell in the extracted folder, run the offline check.
 ```
 
 Read `%LOCALAPPDATA%\Zipline Desktop\Self-check.txt`. This check creates a sample clip, tests the media tools and generates a thumbnail. It skips your screen, microphone, app window and Zipline server.
+
+## An update is waiting
+
+Check **Settings > Windows > About**. On the installed edition, choose **Quit** in the tray once your recording or transfer finishes. Reopen the app from Start. If GitHub is unavailable or verification fails, the current installation stays in place. The app retries on its next launch. You can also download the installer manually from [Releases](https://github.com/heavy333/ZP-control/releases/latest).
+
+The portable edition needs a new ZIP for each update. [Choose a download](Getting-started.md#choose-a-download).
 
 ## Replay cannot find the game
 
@@ -26,6 +32,6 @@ Open **Transfers > Needs attention**. Check the account, connection and file siz
 
 ## Report a problem
 
-[Open an issue](https://github.com/HelpMePleasepls/ZP-control/issues/new/choose) with your Windows version, app version and steps to reproduce it. Remove tokens, private URLs, local paths and identifying details from any logs or images.
+[Open an issue](https://github.com/heavy333/ZP-control/issues/new/choose) with your Windows version, app version and steps to reproduce it. Remove tokens, private URLs, local paths and identifying details from any logs or images.
 
 [Wiki](Home.md)

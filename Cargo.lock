@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "zipline-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4020,6 +4020,7 @@ dependencies = [
  "png",
  "reqwest",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

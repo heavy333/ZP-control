@@ -4,13 +4,13 @@
 
 # ZP control
 
-[![Latest release](https://img.shields.io/github/v/release/HelpMePleasepls/ZP-control?label=Release&logo=github)](https://github.com/HelpMePleasepls/ZP-control/releases/latest)
-[![Windows downloads](https://img.shields.io/github/downloads/HelpMePleasepls/ZP-control/total?label=Downloads&logo=github)](https://github.com/HelpMePleasepls/ZP-control/releases)
-[![Last commit](https://img.shields.io/github/last-commit/HelpMePleasepls/ZP-control/main?label=Updated&logo=github)](https://github.com/HelpMePleasepls/ZP-control/commits/main)
+[![Latest release](https://img.shields.io/github/v/release/heavy333/ZP-control?label=Release&logo=github)](https://github.com/heavy333/ZP-control/releases/latest)
+[![Windows downloads](https://img.shields.io/github/downloads/heavy333/ZP-control/total?label=Downloads&logo=github)](https://github.com/heavy333/ZP-control/releases)
+[![Last commit](https://img.shields.io/github/last-commit/heavy333/ZP-control/main?label=Updated&logo=github)](https://github.com/heavy333/ZP-control/commits/main)
 [![MIT license](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE.txt)
 [![Read the wiki](https://img.shields.io/badge/Read-Wiki-7058bf?logo=github)](wiki/Home.md)
 
-**[Download for Windows x64](https://github.com/HelpMePleasepls/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip)** · [Getting started](wiki/Getting-started.md) · [Release notes](https://github.com/HelpMePleasepls/ZP-control/releases/latest)
+**[Windows installer](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Setup.exe)** · **[Portable ZIP](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip)** · [Getting started](wiki/Getting-started.md) · [Release notes](https://github.com/heavy333/ZP-control/releases/latest)
 
 </div>
 
@@ -31,7 +31,12 @@ ZP control is a Windows app for recording gameplay and sharing clips through you
 
 ### Setting up
 
-1. [Download the ZIP](https://github.com/HelpMePleasepls/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip), extract the whole folder and open `ZP control.exe`.
+| Windows x64 | How to run it | Updates |
+| --- | --- | --- |
+| [Installer](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Setup.exe) | Run Setup and open ZP control from Start. | Automatic when you quit. Turn them off in **Settings > Windows**. |
+| [Portable ZIP](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip) | Extract the whole folder and open `ZP control.exe`. | Manual. Download a new ZIP when you want to update. |
+
+1. Choose one download. If you're switching editions, quit the running copy from the tray first.
 2. Open **Capture** and check your audio settings. **Microphone is on by default.**
 3. With a game in focus, press **Ctrl+Shift+F8** to start replay. Press **Ctrl+Shift+F10** to save a clip.
 
@@ -39,7 +44,7 @@ You can record and edit offline. To share, enter your Zipline server address and
 
 ### Compatibility
 
-Windows 10 or 11 on x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Capturing game audio separately requires Windows build 20348 or later. The portable ZIP includes FFmpeg and FFprobe. The executable is unsigned.
+Windows 10 or 11 on x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Capturing game audio separately requires Windows build 20348 or later. Both downloads include FFmpeg and FFprobe. Windows may show an unknown publisher warning. The installed app verifies updates with the project’s signing key. [How updates work](wiki/Getting-started.md#updates).
 
 ### Help and development
 

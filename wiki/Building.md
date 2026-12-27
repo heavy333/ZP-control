@@ -7,7 +7,7 @@ Install [Rust](https://rustup.rs/) and the Visual Studio C++ desktop build tools
 Run these commands in PowerShell.
 
 ```powershell
-git clone https://github.com/HelpMePleasepls/ZP-control.git
+git clone https://github.com/heavy333/ZP-control.git
 Set-Location ZP-control
 .\tools\build.ps1 -Test
 & '.\build\ZP control\ZP control.exe' --self-check
@@ -16,6 +16,18 @@ Set-Location ZP-control
 The build uses `Cargo.lock`, copies the x64 WebView2 loader from the locked dependency and downloads Gyan's FFmpeg 9.1 essentials ZIP into `build`. It checks the archive's SHA-256 before extracting the two tools and their notices. You can supply a downloaded archive with `-FFmpegArchive 'C:\Downloads\ffmpeg-9.1-essentials_build.zip'`.
 
 The output folder is `build\ZP control`. Copy the whole folder to run it elsewhere. Omit `-Test` to skip the native tests.
+
+## Windows installer
+
+Install [Inno Setup 7](https://jrsoftware.org/isdl.php). Add its compiler to your PATH or pass the path to `ISCC.exe` as `-InnoCompiler`. The release build uses Inno Setup 7.1.1.
+
+```powershell
+.\tools\build.ps1 -Installer -Test
+```
+
+This builds the `installed` Cargo feature into `build\installed\ZP control` and produces `build\ZP-control-Setup.exe`. The default build omits the update client. A loose copy of the installed binary will only update when its path and version match the per-user installation registered by Setup.
+
+See [releasing updates](Releasing.md) for the signed manifest format and verification steps. Forks distributing their own installer should use a different app ID, mutex names, project URL and update key.
 
 ## UI and tests
 
@@ -41,9 +53,10 @@ npm run test:desktop
 | Path | Contents |
 | --- | --- |
 | [ZPControl](../ZPControl) | Rust application, Windows capture, media processing and Zipline API |
+| [ZPControl.Setup](../ZPControl.Setup) | Per-user Windows installer and uninstaller |
 | [ZPC-ui](../ZPC-ui) | WebView2 interface, editor and media library |
 | [ZPControl.Tests](../ZPControl.Tests) | JavaScript tests, generated video and desktop fixtures |
-| [resources](../resources) | Icon, screenshots, portable instructions and notices |
+| [resources](../resources) | Icon, screenshots, download instructions and notices |
 | [tools](../tools) | Windows build and asset scripts |
 | [wiki](Home.md) | Guides distributed with the source |
 

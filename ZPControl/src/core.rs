@@ -425,7 +425,7 @@ fn wave_key(key: &str) -> Result<&str> {
 
 fn defaults() -> Value {
     json!({"server":"","cdn":"","chunk":8,"tray":true,
-       "notify":true,"replaySound":true,"replayHud":true,"hover":true,"copy":"normal","context":false,"watch":"","local":false,"preset":"discord","encoder":"auto",
+       "autoUpdate":true,"notify":true,"replaySound":true,"replayHud":true,"hover":true,"copy":"normal","context":false,"watch":"","local":false,"preset":"discord","encoder":"auto",
        "startReplayKey":"Ctrl+Shift+F8","recordKey":"Ctrl+Shift+F9","replayKey":"Ctrl+Shift+F10","replay15Key":"","replay30Key":"","replay60Key":"","bookmarkKey":"",
        "libraryKey":"Ctrl+Shift+L","pasteKey":"Ctrl+Shift+U",
        "autoUpload":true,"removeAfterUpload":true,
@@ -468,7 +468,7 @@ impl Core {
                         }
                     }
                 } else if (k == "autoReplay" && auto_policy(v).is_err())
-                    || (matches!(k.as_str(), "replaySound" | "replayHud") && !v.is_boolean())
+                    || (matches!(k.as_str(), "replaySound" | "replayHud" | "autoUpdate") && !v.is_boolean())
                     || (k == "startReplayKey" && !v.is_string())
                 {
                     continue;
@@ -607,6 +607,7 @@ impl Core {
         json!({"settings":state.settings,"library":state.library_view(),"jobs":state.job_view(),"user":state.user,
        "unboundClips":state.jobs.iter().filter(|j| unsent_clip(j) && j.scope.is_empty()).count(),
        "clips":self.clips,"exportsFolder":self.exports,"platform":if cfg!(windows){"win32"}else{"test"},
+       "installedBuild":cfg!(all(windows, feature = "installed")),
        "sessionOnly":state.user.is_some()&&state.secret.is_empty(),"version":env!("CARGO_PKG_VERSION"),"capture":capture,
        "scanError":*self.last_error.lock(),"hotkeyError":*self.key_error.lock()})
     }
@@ -2384,6 +2385,18 @@ mod tests {
             reloaded.data.lock().settings["cdn"].as_str(),
             Some("https://cdn.saved.example")
         );
+        Ok(())
+    }
+    #[test]
+    fn update_preference_survives_relaunch_and_cannot_switch_editions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = app(dir.path())?;
+        assert_eq!(core.data.lock().settings["autoUpdate"], true);
+        core.update_settings(&json!({"autoUpdate":false,"installedBuild":true}))?;
+        drop(core);
+        let reopened = app(dir.path())?;
+        assert_eq!(reopened.data.lock().settings["autoUpdate"], false);
+        assert_eq!(reopened.model()["installedBuild"], cfg!(all(windows, feature = "installed")));
         Ok(())
     }
     #[test]

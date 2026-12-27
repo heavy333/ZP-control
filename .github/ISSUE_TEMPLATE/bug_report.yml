@@ -9,9 +9,19 @@ body:
     id: version
     attributes:
       label: ZP control version
-      placeholder: "0.1.0"
+      placeholder: "0.1.1"
     validations:
       required: true
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Edition
+      description: Check Settings > Windows > About.
+      options:
+        - Installed
+        - Portable ZIP
+        - Built from source
+        - Unsure
   - type: input
     id: windows
     attributes:

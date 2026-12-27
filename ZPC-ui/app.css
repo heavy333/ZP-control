@@ -3688,6 +3688,12 @@ details.advanced .field select {
   overflow-wrap: anywhere;
   user-select: text;
 }
+.toolsView #updateStatus {
+  margin: 8px 0 0 29px;
+}
+.toolsView .aboutRow + .help {
+  margin-top: 12px;
+}
 .toolsView .aboutRow {
   gap: 14px;
 }
