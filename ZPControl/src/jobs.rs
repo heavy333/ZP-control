@@ -282,6 +282,7 @@ impl Core {
         let mut ready = false;
         {
             let mut s = self.data.lock();
+            if s.jobs.is_empty() { return; }
             let scope = s.scope();
             if self.closing.load(Ordering::Acquire) || s.settings["autoUpload"] != true || scope.is_empty() {
                 return;

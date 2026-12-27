@@ -564,8 +564,16 @@ fn poll_replay_offers(app: &Arc<Core>) -> thread::JoinHandle<()> {
     let weak: Weak<Core> = Arc::downgrade(app);
     thread::spawn(move || {
         let mut automatic = AutomaticReplay::default();
+        let mut enabled = true;
         loop {
-            thread::park_timeout(Duration::from_secs(2));
+            if enabled {
+                thread::park_timeout(Duration::from_secs(2));
+            } else {
+                // Saving preferences unparks this worker. No timer is needed
+                // while automatic replay is disabled.
+                thread::park();
+                enabled = true;
+            }
             let Some(app) = weak.upgrade() else { break };
             if app.closing.load(Ordering::Acquire) {
                 continue;
@@ -575,6 +583,7 @@ fn poll_replay_offers(app: &Arc<Core>) -> thread::JoinHandle<()> {
                 data.settings.clone()
             };
             automatic.poll(&app, &settings);
+            enabled = automatic.active.is_some() || settings["autoReplay"]["enabled"] == true;
         }
     })
 }
@@ -918,12 +927,37 @@ fn show(window: &Window, view: &WebView) {
     window.set_visible(true);
     let _ = view.set_visible(true);
     window.set_focus();
+    deliver(view, "shown", &Value::Null);
 }
 fn deliver(view: &WebView, kind: &str, value: &Value) {
     let code = format!("window.receiveZipline?.({},{})", json!(kind), value);
     let _ = view.evaluate_script(&code);
 }
-fn dispatch_shortcut(core: &Core, view: &WebView, action: &str) {
+fn shortcut_length(action: &str) -> Option<Value> {
+    match action {
+        "replay" => Some(Value::Null),
+        "replay15" => Some(json!({"seconds":15})),
+        "replay30" => Some(json!({"seconds":30})),
+        "replay60" => Some(json!({"seconds":60})),
+        _ => None,
+    }
+}
+
+fn dispatch_shortcut(core: &Arc<Core>, window: &Window, view: &WebView, action: &str) {
+    // The WebView can be throttled or paged out while gaming. A replay
+    // shortcut can go straight to the same worker used by the visible UI.
+    if !window.is_visible() || window.is_minimized() {
+        if let Some(request) = shortcut_length(action) {
+            let app = core.clone();
+            thread::spawn(move || {
+                if let Err(e) = app.handle("replay", request) {
+                    app.notify("Replay couldn't be saved", &e.to_string());
+                    app.note(&e.to_string());
+                }
+            });
+            return;
+        }
+    }
     if matches!(
         action,
         "replay" | "replay15" | "replay30" | "replay60" | "bookmark" | "startReplay"
@@ -944,25 +978,41 @@ fn incoming(home: &Path, files: Vec<PathBuf>) -> Result<()> {
 }
 fn poll_inbox(app: &Arc<Core>) {
     let weak = Arc::downgrade(app);
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(650));
-        let Some(app) = weak.upgrade() else { break };
-        if let Ok(files) = fs::read_dir(app.home.join("inbox")) {
-            for entry in files.flatten() {
-                let file = entry.path();
-                if file.extension().is_none_or(|e| e != "json")
-                    || !entry
-                        .metadata()
-                        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
-                {
-                    continue;
+    let path = app.home.join("inbox");
+    thread::spawn(move || {
+        loop {
+            let _ = fs::create_dir_all(&path);
+            // Subscribe first so a second launch cannot race the initial scan.
+            let watcher = crate::changes::Directory::open(&path);
+            loop {
+                let Some(app) = weak.upgrade() else { return };
+                if let Ok(files) = fs::read_dir(&path) {
+                    for entry in files.flatten() {
+                        let file = entry.path();
+                        if file.extension().is_none_or(|e| e != "json")
+                            || !entry
+                                .metadata()
+                                .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+                        {
+                            continue;
+                        }
+                        let Ok(bytes) = fs::read(&file) else { continue };
+                        let _ = fs::remove_file(file);
+                        if let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) {
+                            (app.event)("show", Value::Null);
+                            if !paths.is_empty() {
+                                pick(&app, paths)
+                            }
+                        }
+                    }
                 }
-                let Ok(bytes) = fs::read(&file) else { continue };
-                let _ = fs::remove_file(file);
-                if let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) {
-                    (app.event)("show", Value::Null);
-                    if !paths.is_empty() {
-                        pick(&app, paths)
+                drop(app);
+                match watcher.as_ref().and_then(|watch| watch.wait(30_000)) {
+                    Some(true) => continue,
+                    Some(false) => break,
+                    None => {
+                        thread::sleep(Duration::from_millis(650));
+                        break;
                     }
                 }
             }
@@ -1230,7 +1280,7 @@ pub fn start() -> Result<()> {
                     }
                 },
                 "shortcut"=>if let Some((_,action))=keys.iter().find(|(k,_)|Some(k.id() as u64)==value.as_u64()){
-                    dispatch_shortcut(&core,&view,action);
+                    dispatch_shortcut(&core,&window,&view,action);
                 },
                 "show"=>show(&window,&view),
                 "action" if value=="startReplay"=>{
@@ -1241,7 +1291,9 @@ pub fn start() -> Result<()> {
                 "action" if value=="replay" || value=="bookmark"=>{
                     // Capture may have changed while the tray menu was open.
                     let allowed=core.capture.lock().as_ref().and_then(|c|tray_capture_action(&c.status()));
-                    if allowed==value.as_str(){deliver(&view,"action",&value);}
+                    if let Some(action) = allowed.filter(|a| Some(*a)==value.as_str()) {
+                        dispatch_shortcut(&core,&window,&view,action);
+                    }
                 }
                 "action" if value=="quit"=>{
                     if core.closing.load(Ordering::Acquire){return}
@@ -1334,7 +1386,7 @@ pub fn start() -> Result<()> {
             Event::MainEventsCleared=>{
                 if shortcut_deadline.is_none()&&buttons.enabled()&&Instant::now()>=side_button_deadline{
                     for action in buttons.poll(){
-                        dispatch_shortcut(&core,&view,action);
+                        dispatch_shortcut(&core,&window,&view,action);
                     }
                     side_button_deadline=Instant::now()+Duration::from_millis(10);
                     *control=ControlFlow::WaitUntil(side_button_deadline);
@@ -1370,6 +1422,20 @@ mod tests {
             assert!(replay_sound_enabled(&json!({"notify": notify})));
             assert!(replay_sound_enabled(&json!({"notify": notify, "replaySound": true})));
             assert!(!replay_sound_enabled(&json!({"notify": notify, "replaySound": false})));
+        }
+    }
+
+    #[test]
+    fn background_save_uses_the_same_replay_requests_as_the_editor() {
+        assert_eq!(shortcut_length("replay"), Some(Value::Null));
+        for n in [15, 30, 60] {
+            assert_eq!(
+                shortcut_length(&format!("replay{n}")),
+                Some(json!({"seconds":n}))
+            );
+        }
+        for action in ["replay90", "startReplay", "bookmark", "record", "paste"] {
+            assert!(shortcut_length(action).is_none());
         }
     }
 

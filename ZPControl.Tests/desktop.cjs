@@ -918,6 +918,21 @@ async function start() {
     await $(selector + '[data-act="replay"]').waitFor({ state: "visible" });
   assert.equal(await $('[data-act="bookmark"]').count(), 0);
   assert.match(await $('header [data-act="replay"]').innerText(), /Share last 30s/);
+  const restoredReplay = await page.evaluate(() => {
+    const original = S.jobs;
+    const running = recordTimer !== null;
+    window.receiveZipline("hidden", null);
+    const paused = recordTimer === null;
+    for (let i = 0; i < 80; ++i) {
+      window.receiveZipline("jobs", [{id: "test", name: "Synthetic clip", stage:"Uploading", progress: i}]);
+    }
+    const unchanged = S.jobs === original;
+    window.receiveZipline("shown", null);
+    const latest = S.jobs[0]?.progress;
+    window.receiveZipline("jobs", original);
+    return {running, paused, unchanged, latest, resumed:recordTimer !== null};
+  });
+  assert.deepEqual(restoredReplay, {running:true, paused:true, unchanged:true, latest:79, resumed:true});
   await page.evaluate(() => action("bookmark", ""));
   await $('#page .primary[data-act="replay"]').click();
   await page.waitForFunction(() => !replayBusy);
@@ -931,7 +946,7 @@ async function start() {
   }
   await page.evaluate(() => window.receiveZipline("capture", null));
   await $("#captureAdvanced > summary").waitFor({ state: "visible" });
-  assert.equal(await page.evaluate(() => capture === null), true);
+  assert.equal(await page.evaluate(() => capture === null && recordTimer === null), true);
   await page.evaluate(() =>
     window.receiveZipline("replayOffer", {
       source: "hwnd:1",

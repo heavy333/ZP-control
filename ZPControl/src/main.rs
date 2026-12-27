@@ -3,6 +3,8 @@ mod api;
 #[cfg(windows)]
 mod audio;
 mod capture;
+#[cfg(windows)]
+mod changes;
 mod core;
 #[cfg(any(windows, test))]
 mod diagnostics;

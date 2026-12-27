@@ -850,6 +850,7 @@ function renderShell() {
       ? btn("bookmark", "Add bookmark", "pin", "primary small", "", bookmarkTitle)
       : btn("replay", replayLabel(capture.config?.seconds), "history", "secondary small", "", replayLabel(capture.config?.seconds) + " · " + clipNotice("Replays"))}${btn("stopCapture", (capture.replay ? "Stop replay" : "Stop") + " <span id=\"timer\">" + fmt((Date.now() - capture.started) / 1000) + "</span>", "square", "live small", "", capture.replay ? "Stop replay" : "Stop and save recording")}</div>`
     : btn("record", '<span class="recDot"></span> Record', "", "secondary");
+  refreshRecord();
 }
 function renderReplayOffer() {
   const main = $("main");
@@ -875,12 +876,35 @@ function renderReplayOffer() {
   if (offer.innerHTML !== html) offer.innerHTML = html;
   offer.hidden = false;
 }
+let recordTimer = null;
+let inTray = false, pendingJobs = null, pendingLibrary = null, pendingUpload = false;
 function refreshRecord() {
-  if (!capture) return;
-  const now = fmt((Date.now() - capture.started) / 1000);
-  for (const el of $$("#timer, #page .captureLive .liveClock h1")) el.textContent = now;
+  clearTimeout(recordTimer);
+  recordTimer = null;
+  if (!capture || inTray || document.hidden) return;
+  const elapsed = Math.max(0, Date.now() - capture.started);
+  const now = fmt(elapsed / 1000);
+  for (const el of $$("#timer, #page .captureLive .liveClock h1")) {
+    if (el.textContent !== now) el.textContent = now;
+  }
+  recordTimer = setTimeout(refreshRecord, 1000 - (elapsed % 1000));
 }
-setInterval(refreshRecord, 700);
+function resumeView() {
+  refreshRecord();
+  if (inTray || document.hidden || !S) return;
+  // Each event contains the complete list. Render the newest state once
+  // instead of replaying every progress change since the window was hidden.
+  const jobs = pendingJobs, files = pendingLibrary, uploaded = pendingUpload;
+  pendingJobs = pendingLibrary = null;
+  pendingUpload = false;
+  if (files) receive("library", files);
+  if (jobs) receive("jobs", jobs);
+  if (uploaded) {
+    go(refreshStats);
+    refreshCloudAfterUpload();
+  }
+}
+document.addEventListener("visibilitychange", resumeView);
 function empty(ic, title, text, cta = "") {
   return `<div class="empty">${bubble(ic)}<h2>${esc(title)}</h2><p>${esc(text)}</p>${cta}</div>`;
 }
@@ -4703,6 +4727,8 @@ function preserveActionFocus(target) {
   };
 }
 function resetCloudAccount() {
+  pendingJobs = pendingLibrary = null;
+  pendingUpload = false;
   if (deleteReview) closeModal();
   clearCloudEdits();
   clearPreviewCache();
@@ -5052,6 +5078,15 @@ function receive(kind, v) {
     return;
   }
   if (!S) return;
+  if (inTray || document.hidden) {
+    if (kind === "jobs") { pendingJobs = v; return; }
+    if (kind === "library") { pendingLibrary = v; return; }
+    if (kind === "uploaded" || kind === "autoUploaded") {
+      clearPageCache();
+      pendingUpload = true;
+      return;
+    }
+  }
   switch (kind) {
     case "duration": {
       const f = S.library.find((f) => f.id === v.id);
@@ -5116,7 +5151,13 @@ function receive(kind, v) {
     case "drag":
       $("#drop").hidden = !v;
       break;
+    case "shown":
+      inTray = false;
+      resumeView();
+      break;
     case "hidden":
+      inTray = true;
+      refreshRecord();
       if (deleteReview) closeModal();
       endShortcut();
       endHover();

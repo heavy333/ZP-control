@@ -846,6 +846,8 @@ impl Core {
         }
         let weak = Arc::downgrade(self);
         thread::spawn(move || {
+            #[cfg(windows)]
+            let mut changes = crate::changes::MediaChanges::default();
             let mut i = 0;
             loop {
                 let Some(app) = weak.upgrade() else { break };
@@ -853,8 +855,14 @@ impl Core {
                     break;
                 }
                 if i % 5 == 0 {
-                    if let Err(e) = app.scan() {
-                        app.note(&e.to_string())
+                    #[cfg(windows)]
+                    let scan = changes.due(&app, i % 60 == 0);
+                    #[cfg(not(windows))]
+                    let scan = true;
+                    if scan {
+                        if let Err(e) = app.scan() {
+                            app.note(&e.to_string())
+                        }
                     }
                 }
                 app.capture_tick();
