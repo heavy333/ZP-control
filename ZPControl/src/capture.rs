@@ -370,7 +370,67 @@ fn parts(dir: &Path) -> Vec<Segment> {
         })
         .collect()
 }
-fn graph(c: &Config) -> Result<String> {
+// Hardware encoders need their native frame type. Forcing yuv420p on a
+// D3D11 input would move uncompressed frames back through system memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VideoPath {
+    Cpu,
+    Nvenc,
+    Amf,
+    QuickSync,
+}
+
+impl VideoPath {
+    fn preferred(encoder: &str) -> Self {
+        match encoder {
+            "h264_nvenc" => Self::Nvenc,
+            "h264_amf" => Self::Amf,
+            "h264_qsv" => Self::QuickSync,
+            _ => Self::Cpu,
+        }
+    }
+
+    fn format(self) -> &'static str {
+        match self {
+            Self::Cpu => "yuv420p",
+            Self::Nvenc | Self::Amf => "d3d11",
+            Self::QuickSync => "qsv",
+        }
+    }
+
+    fn filters(self, fps: u32) -> String {
+        match self {
+            Self::Cpu => format!("hwdownload,format=bgra,fps={fps},format=yuv420p"),
+            // gfxcapture scales to the requested dimensions on the GPU. Feed its
+            // BGRA textures directly to the encoder. Avoid carrying an RGB/full
+            // range tag into the limited-range YUV stream produced by NVENC.
+            Self::Nvenc | Self::Amf => format!("fps={fps},setparams=range=limited:colorspace=bt470bg"),
+            // Direct mapping fails explicitly on unsupported adapters. The QSV
+            // video processor converts the mapped RGB texture to NV12.
+            Self::QuickSync => format!("fps={fps},hwmap=derive_device=qsv:mode=read+direct,format=qsv,vpp_qsv=format=nv12,setparams=range=limited:colorspace=bt470bg"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct EncoderStartup(String);
+impl std::fmt::Display for EncoderStartup {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+impl std::error::Error for EncoderStartup {}
+
+// Retry the original conversion path only when the encoder failed before
+// producing a recording. Never retry a failed permission or source check.
+fn start_video<T>(path: VideoPath, mut launch: impl FnMut(VideoPath) -> Result<T>) -> Result<T> {
+    match launch(path) {
+        Err(err) if path != VideoPath::Cpu && err.is::<EncoderStartup>() => launch(VideoPath::Cpu),
+        result => result,
+    }
+}
+
+fn graph(c: &Config, path: VideoPath) -> Result<String> {
     let (kind, id) = c
         .source
         .split_once(':')
@@ -382,10 +442,22 @@ fn graph(c: &Config) -> Result<String> {
         "Select a game window or monitor."
     );
     let w = c.height * 16 / 9;
-    Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},hwdownload,format=bgra,fps={},format=yuv420p[v]",
-        u8::from(c.cursor),c.height,c.fps,c.fps))
+    Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},{}[v]",
+        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps)))
 }
+#[cfg(test)]
 fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder: &str) -> Command {
+    capture_command(tools, dir, cfg, filter, encoder, VideoPath::Cpu)
+}
+
+fn capture_command(
+    tools: &Tools,
+    dir: &Path,
+    cfg: &Config,
+    filter: &str,
+    encoder: &str,
+    path: VideoPath,
+) -> Command {
     let mut c = command(&tools.ff);
     c.current_dir(dir)
         .args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
@@ -420,7 +492,11 @@ fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder
         add_audio(
             0,
             if both { "[desk]" } else { "0:a:0" },
-            if cfg.game_only { "Game audio" } else { "System audio" },
+            if cfg.game_only {
+                "Game audio"
+            } else {
+                "System audio"
+            },
         );
     }
     if cfg.mic {
@@ -445,7 +521,7 @@ fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder
         "-bf",
         "0",
         "-pix_fmt",
-        "yuv420p",
+        path.format(),
     ]);
     if encoder == "libx264" {
         c.args([
@@ -634,6 +710,7 @@ pub struct Capture {
     started: u64,
     clock: Instant,
     encoder: String,
+    path: VideoPath,
     stop_audio: Cancel,
     problem: Arc<Mutex<String>>,
     #[cfg(windows)]
@@ -674,9 +751,6 @@ impl Capture {
         settings: &Value,
         check: impl Fn() -> Result<()>,
     ) -> Result<Self> {
-        #[cfg(windows)]
-        let game_pid = resolve_game_pid(&cfg)?;
-        #[cfg(not(windows))]
         validate_game_only(&cfg)?;
         ensure!(
             (1..=MAX_BUFFER_SECONDS).contains(&cfg.seconds),
@@ -690,10 +764,32 @@ impl Capture {
             "Unsupported capture settings."
         );
         let codec = tools.encoder(&cfg.encoder)?;
-        let source = match filter {
-            Some(s) => s.into(),
-            None => graph(&cfg)?,
+        let preferred = if filter.is_some() {
+            VideoPath::Cpu
+        } else {
+            VideoPath::preferred(&codec)
         };
+        start_video(preferred, |path| {
+            check()?;
+            let source = match filter {
+                Some(s) => s.to_owned(),
+                None => graph(&cfg, path)?,
+            };
+            Self::start_attempt(tools, cache, cfg.clone(), &source, &codec, path, &check)
+        })
+    }
+
+    fn start_attempt(
+        tools: &Tools,
+        cache: &Path,
+        cfg: Config,
+        source: &str,
+        codec: &str,
+        path: VideoPath,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        let game_pid = resolve_game_pid(&cfg)?;
         let dir = cache.join(format!("capture-{}", uid()));
         fs::create_dir(&dir)?;
         let mut cleanup = ForgetOnError(Some(dir.clone()));
@@ -706,7 +802,7 @@ impl Capture {
             write_bookmarks(&dir, &[])?;
         }
         check()?;
-        let mut child = encode_command(tools, &dir, &cfg, &source, &codec)
+        let mut child = capture_command(tools, &dir, &cfg, source, codec, path)
             .spawn()
             .context("Cannot start the capture encoder.")?;
         #[cfg(windows)]
@@ -733,7 +829,8 @@ impl Capture {
             config: cfg,
             started: now(),
             clock: Instant::now(),
-            encoder: codec,
+            encoder: codec.to_owned(),
+            path,
             #[cfg(windows)]
             _job,
             stop_audio: Cancel::default(),
@@ -763,16 +860,19 @@ impl Capture {
         loop {
             check()?;
             if rec.child.try_wait()?.is_some() {
-                bail!("Capture could not start. {}", rec.error())
+                return Err(
+                    EncoderStartup(format!("Capture could not start. {}", rec.error())).into(),
+                );
             }
             if rec.dir.join("part00000000.mkv").exists() {
                 break;
             }
             if start.elapsed() > Duration::from_secs(8) {
-                bail!(
+                return Err(EncoderStartup(format!(
                     "No frames received. Make sure the window is visible. {}",
                     rec.error()
-                )
+                ))
+                .into());
             }
             thread::sleep(Duration::from_millis(60));
         }
@@ -791,7 +891,7 @@ impl Capture {
         }
     }
     pub fn status(&self) -> Value {
-        json!({"automatic":self.auto_token.is_some(),"started":self.started,"config":self.config,"encoder":self.encoder,"name":self.config.source_name,"replay":self.config.replay,"bufferSeconds":self.config.buffer_seconds,"bookmarks":self.bookmarks})
+        json!({"automatic":self.auto_token.is_some(),"started":self.started,"config":self.config,"encoder":self.encoder,"pipeline":self.path.format(),"name":self.config.source_name,"replay":self.config.replay,"bufferSeconds":self.config.buffer_seconds,"bookmarks":self.bookmarks})
     }
     fn output(&self, folder: &Path, replay: bool) -> PathBuf {
         let game = if self.config.game.trim().is_empty() {
@@ -1275,6 +1375,87 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_capture_keeps_frames_on_device_and_preserves_output_cadence() -> Result<()> {
+        let cfg = Config {
+            source: "hwnd:10".into(),
+            fps: 120,
+            height: 1440,
+            system: false,
+            ..Config::default()
+        };
+        let tools = Tools::from_dir(Path::new(""));
+        for (enc, fmt, stage) in [
+            (
+                "h264_nvenc",
+                "d3d11",
+                "setparams=range=limited:colorspace=bt470bg",
+            ),
+            (
+                "h264_amf",
+                "d3d11",
+                "setparams=range=limited:colorspace=bt470bg",
+            ),
+            (
+                "h264_qsv",
+                "qsv",
+                "hwmap=derive_device=qsv:mode=read+direct,format=qsv,vpp_qsv=format=nv12",
+            ),
+            (
+                "libx264",
+                "yuv420p",
+                "hwdownload,format=bgra,fps=120,format=yuv420p",
+            ),
+        ] {
+            let path = VideoPath::preferred(enc);
+            let graph = graph(&cfg, path)?;
+            assert!(
+                graph.contains("width=2560:height=1440:resize_mode=scale_aspect:max_framerate=120")
+            );
+            assert!(graph.contains("fps=120"));
+            assert!(graph.contains(stage));
+            assert_eq!(graph.contains("hwdownload"), enc == "libx264");
+            let cmd = capture_command(&tools, Path::new(""), &cfg, &graph, enc, path);
+            let args = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy())
+                .collect::<Vec<_>>();
+            assert!(args.windows(2).any(|p| p == ["-pix_fmt", fmt]));
+            assert!(args.windows(2).any(|p| p == ["-c:v", enc]));
+            assert!(args.windows(2).any(|p| p == ["-g", "240"]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_failed_hardware_start_retries_with_cpu_conversion() -> Result<()> {
+        let mut attempts = Vec::new();
+        let fallback = start_video(VideoPath::Nvenc, |path| {
+            attempts.push(path);
+            if path == VideoPath::Nvenc {
+                return Err(EncoderStartup("device unavailable".into()).into());
+            }
+            Ok(path)
+        })?;
+        assert_eq!(fallback, VideoPath::Cpu);
+        assert_eq!(attempts, [VideoPath::Nvenc, VideoPath::Cpu]);
+        attempts.clear();
+        let result: Result<()> = start_video(VideoPath::QuickSync, |path| {
+            attempts.push(path);
+            bail!("The game window changed.")
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, [VideoPath::QuickSync]);
+        attempts.clear();
+        let result: Result<()> = start_video(VideoPath::Cpu, |path| {
+            attempts.push(path);
+            Err(EncoderStartup("unavailable".into()).into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, [VideoPath::Cpu]);
+        Ok(())
+    }
 
     fn segment(name: &str, start: f64, end: f64) -> Segment {
         Segment {
