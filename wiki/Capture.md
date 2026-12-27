@@ -22,7 +22,7 @@ To remap a shortcut, open **Settings > Shortcuts**, select the action and press 
 
 In **Settings > Windows**, use **Show replay tips in games** to see your shortcut when replay starts and a checkmark when a clip is saved. **ZP control notifications** controls other messages, including the hint when no game is found. You can turn the save sound on or off separately.
 
-Banners appear in the corner of your screen in windowed and borderless games. They follow your Windows animation settings and let clicks pass through to the game.
+Banners appear at the top center of the game display in windowed and borderless modes. They follow your Windows animation settings and let clicks pass through to the game.
 
 ## Where the replay is kept
 

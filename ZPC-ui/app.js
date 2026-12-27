@@ -142,24 +142,26 @@ function toast(text, style = "", title = "") {
   const host = $("#modal").open ? $("#modal") : document.body;
   const t = $("#toasts");
   if (t.parentNode !== host) host.append(t);
-  const item = document.createElement("div");
+  let item = document.createElement("div");
   item.className = "toast " + style;
-  const symbol = title
-    ? '<span aria-hidden="true" class="toastSymbol"></span>'
-    : icon(style === "bad" ? "circle-alert" : style === "pending" ? "history" : "check", 19);
+  const symbol = '<span aria-hidden="true" class="toastSymbol"></span>';
   item.innerHTML = symbol + `<span>${title ? `<strong>${esc(title)}</strong>` : ""}${esc(text)}</span>`;
-  const previous = t.lastElementChild;
-  if (previous?.className === item.className && previous.textContent === item.textContent)
-    previous.remove();
-  t.append(item);
+  const previous = t.querySelector(".toast:last-of-type");
+  if (style !== "pending" && previous?.isEqualNode(item)) {
+    // Repeated clicks extend the same message without replaying its entrance.
+    clearTimeout(previous.expiry);
+    item = previous;
+  } else {
+    t.append(item);
+  }
   const visible = t.querySelectorAll(".toast");
   if (visible.length > 4) visible[0].remove();
   if (style !== "pending") {
-    setTimeout(() => {
+    item.expiry = setTimeout(() => {
       if (!item.isConnected) return;
       if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return item.remove();
       item.classList.add("leaving");
-      setTimeout(() => item.remove(), 160);
+      setTimeout(() => item.remove(), 250);
     }, style === "bad" || style === "game" ? 6500 : 3400);
   }
   return item;
@@ -3677,7 +3679,7 @@ function settings() {
       toolsSection(
         "Desktop integration",
         `<div class="settingsRows">${check("tray", st.tray, "Close to the system tray", "Keep shortcuts available. Active capture and transfers always stay in the tray.")}
-    ${check("notify", st.notify, "ZP control notifications", "Show custom pop-ups in the corner of your screen for uploads, previews and errors.")}
+    ${check("notify", st.notify, "ZP control notifications", "Show uploads, previews and errors at the top of your screen.")}
     ${check("replaySound", st.replaySound !== false, "Play a sound when a replay is saved", "Works even when ZP control notifications are off.")}
     ${check("replayHud", st.replayHud !== false, "Show replay tips in games", "See your shortcut when replay starts and a confirmation when you save a clip. Works in windowed and borderless games.")}
     ${check("context", st.context, "Add “Upload to Zipline” to File Explorer", "Opens the selected file for review. Disable before moving or deleting ZP control. On Windows 11 check Show more options.")}
@@ -4338,7 +4340,7 @@ async function saveReplay(seconds = null, target) {
   if (capBusy || replayBusy) return;
   if (!capture) {
     if (target && seconds === null) navigate("capture");
-    toast("Start instant replay first.");
+    toast("Start instant replay first.", "info");
     return;
   }
   if (!capture.replay) return;
@@ -4371,6 +4373,7 @@ async function addBookmark() {
         : result?.bookmarks && Number.isFinite(result.at)
           ? `Bookmark ${result.bookmarks.length} saved at ${fmt(result.at)}`
           : "Bookmark saved",
+      result?.added === false ? "info" : "",
     );
   } finally {
     bookmarkBusy = false;
@@ -4394,7 +4397,7 @@ async function reviewReplayOffer() {
   ) {
     replayOffer = null;
     renderReplayOffer();
-    toast("That game window or profile is no longer available.");
+    toast("That game window or profile is no longer available.", "bad");
     return;
   }
   lastCapture = {

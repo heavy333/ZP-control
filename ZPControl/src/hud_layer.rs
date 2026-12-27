@@ -1,5 +1,5 @@
-//! One premultiplied BGRA surface per visible notification. The text, glow
-//! and shadow are drawn once. Only the small symbol changes during entry.
+//! One static, premultiplied BGRA surface per notification. Windows slides
+//! the whole card into view without repainting the icon or the text.
 use super::{Notice, Symbol};
 use std::{io::Cursor, ptr, sync::OnceLock};
 use windows_sys::Win32::{
@@ -14,18 +14,43 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA},
 };
 
-const TILE: usize = 88;
-const STEPS: usize = 16;
-const SHEET: usize = TILE * STEPS;
-const PAD: i32 = 14;
-const WIDTH: i32 = 356;
-const HEIGHT: i32 = 80;
+const ICON: i32 = 28;
+const TILE: usize = ICON as usize * 3;
+const SHEET: usize = TILE * 7;
+const PAD: i32 = 16;
+const WIDTH: i32 = 440;
+const MOVE: u32 = 250;
+
+// Match the top-center Mantine transition used in Zipline. Time is the
+// horizontal axis of cubic-bezier(.51,.3,0,1.21), not the curve parameter.
+fn progress(ms: u32) -> f32 {
+    if ms == 0 {
+        return 0.;
+    }
+    if ms >= MOVE {
+        return 1.;
+    }
+    let time = ms as f32 / MOVE as f32;
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..14 {
+        let t = (lo + hi) / 2.;
+        let u = 1. - t;
+        if 3. * u * u * t * 0.51 + t * t * t < time {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    let t = (lo + hi) / 2.;
+    let u = 1. - t;
+    3. * u * t * (u * 0.30 + t * 1.21) + t * t * t
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Frame {
     pub(super) alpha: u8,
-    pub(super) offset: i32,
-    pub(super) step: usize,
+    // Vertical displacement as a fraction of the card height.
+    pub(super) offset: f32,
     pub(super) next_ms: u32,
 }
 
@@ -39,33 +64,27 @@ impl Frame {
         let remaining = lifetime.checked_sub(elapsed).filter(|n| *n > 0)?;
         let mut frame = Self {
             alpha: 255,
-            offset: 0,
-            step: STEPS - 1,
+            offset: 0.,
             next_ms: remaining,
         };
         if !motion {
             return Some(frame);
         }
-        // An edge entrance, a short stroke, then no timer ticks until exit.
-        const DRAW: u32 = 360;
-        const EXIT: u32 = 160;
-        if elapsed < DRAW {
-            let distance = (1.0 - elapsed as f32 / 240.0).max(0.0).powi(3);
-            // Keep the panel in place if a new receipt interrupts this one.
-            let (fade, slide) = origin.map_or((208., 18.), |old| {
-                ((255 - old.alpha) as f32, old.offset as f32)
-            });
-            frame.alpha = 255 - (fade * distance).round() as u8;
-            frame.offset = (slide * distance).round() as i32;
-            frame.step = elapsed as usize * (STEPS - 1) / DRAW as usize;
-            frame.next_ms = 16.min(DRAW - elapsed);
-        } else if remaining > EXIT {
-            frame.next_ms = remaining - EXIT;
-        } else {
-            let out = (1.0 - remaining as f32 / EXIT as f32).powi(2);
-            frame.alpha = 255 - (255.0 * out).round() as u8;
-            frame.offset = (12.0 * out).round() as i32;
+        let (alpha, offset) = origin.map_or((0, -1.), |f| (f.alpha, f.offset));
+        if remaining <= MOVE {
+            let p = progress(MOVE - remaining);
+            frame.alpha = (255. * (1. - p)).round() as u8;
+            frame.offset = -p;
             frame.next_ms = 16.min(remaining);
+        } else if elapsed < MOVE && (alpha != 255 || offset != 0.) {
+            // A save can replace the shortcut hint mid-transition.
+            let p = progress(elapsed);
+            frame.alpha = (alpha as f32 + (255 - alpha) as f32 * p).round() as u8;
+            frame.offset = offset * (1. - p);
+            frame.next_ms = 16.min(MOVE - elapsed);
+        } else {
+            // One wake-up at dismissal, no ongoing animation or icon work.
+            frame.next_ms = remaining - MOVE;
         }
         Some(frame)
     }
@@ -77,10 +96,10 @@ fn artwork() -> Option<&'static [u8]> {
         .get_or_init(|| {
             let input = Cursor::new(include_bytes!("../../ZPC-ui/banners.png"));
             let mut reader = png::Decoder::new(input).read_info().ok()?;
-            let mut rgba = vec![0; SHEET * TILE * 4 * 4];
+            let mut rgba = vec![0; SHEET * TILE * 4];
             let meta = reader.next_frame(&mut rgba).ok()?;
             (meta.width as usize == SHEET
-                && meta.height as usize == TILE * 4
+                && meta.height as usize == TILE
                 && meta.color_type == png::ColorType::Rgba
                 && meta.bit_depth == png::BitDepth::Eight)
                 .then_some(rgba)
@@ -89,26 +108,16 @@ fn artwork() -> Option<&'static [u8]> {
 }
 
 impl Symbol {
-    // Rows in tools/banners.mjs. The last row holds still icons and the mark.
-    fn tile(self, step: usize) -> (usize, usize) {
+    // Same order as tools/banners.mjs and .toastSymbol.
+    fn icon(self) -> usize {
         match self {
-            Self::Saved => (step, 0),
-            Self::Game => (step, 1),
-            Self::Replay => (step, 2),
-            Self::Recording => (0, 3),
-            Self::Warning => (1, 3),
-            Self::Link => (2, 3),
-            Self::Info => (3, 3),
-        }
-    }
-
-    fn tint(self) -> [f32; 3] {
-        match self {
-            Self::Saved => [14., 75., 74.],
-            Self::Game | Self::Warning => [96., 59., 37.],
-            Self::Recording => [99., 39., 61.],
-            Self::Link => [25., 63., 109.],
-            _ => [55., 51., 113.],
+            Self::Saved => 0,
+            Self::Game => 1,
+            Self::Replay => 2,
+            Self::Recording => 3,
+            Self::Warning => 4,
+            Self::Link => 5,
+            Self::Info => 6,
         }
     }
 }
@@ -121,9 +130,6 @@ pub(super) struct Layer {
     size: SIZE,
     corner: POINT,
     scale: f32,
-    symbol: Symbol,
-    icon_base: Vec<u32>,
-    last_tile: Option<(usize, usize)>,
 }
 
 impl Drop for Layer {
@@ -139,34 +145,46 @@ impl Drop for Layer {
 impl Layer {
     pub(super) fn new(notice: &Notice, work: RECT, dpi: u32) -> Option<Self> {
         let available = (work.right - work.left, work.bottom - work.top);
-        if available.0 < 272 || available.1 < HEIGHT + 2 * PAD {
+        const MAX_HEIGHT: i32 = 82;
+        if available.0 < 272 || available.1 < MAX_HEIGHT + 2 * PAD {
             return None;
         }
         let scale = (dpi as f32 / 96.)
             .clamp(1., 3.)
             .min(available.0 as f32 / 272.)
-            .min(available.1 as f32 / (HEIGHT + 2 * PAD) as f32);
+            .min(available.1 as f32 / (MAX_HEIGHT + 2 * PAD) as f32);
         let px = |n: i32| (n as f32 * scale).round() as i32;
-        let size = SIZE {
-            cx: available.0.min(px(WIDTH + 2 * PAD)),
-            cy: px(HEIGHT + 2 * PAD),
-        };
-        let corner = POINT {
-            x: work.right - size.cx - px(6).min(available.0 - size.cx),
-            y: work.top + px(6).min(available.1 - size.cy),
-        };
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
-        info.bmiHeader.biWidth = size.cx;
-        info.bmiHeader.biHeight = -size.cy; // top down
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
+        let width = available.0.min(px(WIDTH + 2 * PAD));
         unsafe {
             let dc = CreateCompatibleDC(ptr::null_mut());
             if dc.is_null() {
                 return None;
             }
+            let body_width = width - px(PAD + 66) - px(PAD + 20);
+            let wrapped = notice.secondary.contains(' ')
+                && text_width(dc, &notice.secondary, px(14)) > body_width;
+            let height = if notice.secondary.is_empty() {
+                48
+            } else if wrapped {
+                MAX_HEIGHT
+            } else {
+                62
+            };
+            let size = SIZE {
+                cx: width,
+                cy: px(height + 2 * PAD),
+            };
+            let corner = POINT {
+                x: work.left + (available.0 - width) / 2,
+                y: work.top,
+            };
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = size_of_val(&info.bmiHeader) as u32;
+            info.bmiHeader.biWidth = size.cx;
+            info.bmiHeader.biHeight = -size.cy; // top down
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
             let mut bits = ptr::null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
             let previous = SelectObject(dc, bitmap);
@@ -185,11 +203,8 @@ impl Layer {
                 size,
                 corner,
                 scale,
-                symbol: notice.symbol(),
-                icon_base: Vec::new(),
-                last_tile: None,
             };
-            layer.compose(notice)?;
+            layer.compose(notice, wrapped)?;
             Some(layer)
         }
     }
@@ -204,13 +219,12 @@ impl Layer {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.size.cx * self.size.cy) as usize) }
     }
 
-    fn compose(&mut self, notice: &Notice) -> Option<()> {
+    fn compose(&mut self, notice: &Notice, wrapped: bool) -> Option<()> {
         let scale = self.scale;
         let width = self.size.cx as usize;
         let (cx, cy) = (self.size.cx as f32 * 0.5, self.size.cy as f32 * 0.5);
-        let tint = self.symbol.tint();
         let pad = PAD as f32;
-        let radius = 15.;
+        let radius = 8.;
         for (y, row) in self.pixels().chunks_exact_mut(width).enumerate() {
             let fy = (y as f32 + 0.5 - cy) / scale;
             let dy = fy.abs() - (cy / scale - pad - radius);
@@ -225,96 +239,81 @@ impl Layer {
                 // Rounded edge, hairline and a soft shadow. Windows takes
                 // premultiplied channels for each pixel, even in the corners.
                 let edge = (0.5 - d * scale).clamp(0., 1.);
-                let shadow = (1. - d / pad).clamp(0., 1.).powi(3) * 92.;
-                if edge == 0. {
-                    *pixel = (shadow as u32) << 24;
-                    continue;
-                }
-                let near =
-                    ((fx + cx / scale - pad - 38.) / 152.).powi(2) + ((fy + 6.) / 104.).powi(2);
-                let glow = (1. - near).max(0.).powi(3);
-                let rim = ((d + 1.) * scale + 0.5).clamp(0., 1.);
-                let light = (40. - fy) * 0.075 + rim * (34. - fy * 0.3);
-                let channel = |base: f32, t: f32| {
-                    ((base + (t - base) * glow * (0.46 + rim * 0.55) + light) * edge).round() as u32
-                };
+                // The card is Dark Blue dark[6]. Keep the shadow neutral.
+                let shade =
+                    (1. - (d - (fy / (cy / scale - pad)).clamp(-1., 1.) * 2.) / pad).clamp(0., 1.);
+                let shadow = shade * shade * 52.;
+                let channel = |value: f32| (value * edge).round() as u32;
                 *pixel = ((shadow + (255. - shadow) * edge).round() as u32) << 24
-                    | channel(16., tint[0]) << 16
-                    | channel(20., tint[1]) << 8
-                    | channel(34., tint[2]);
+                    | channel(24.) << 16
+                    | channel(28.) << 8
+                    | channel(40.);
             }
         }
-
-        let x = self.px(PAD + 74);
-        let right = self.size.cx - self.px(PAD + 16);
-        let label_end = right - self.px(40);
+        let x = self.px(PAD + 66);
+        let right = self.size.cx - self.px(PAD + 20);
         let center = self.size.cy / 2;
+        let top = if notice.secondary.is_empty() {
+            center - self.px(10)
+        } else {
+            self.px(PAD + 10)
+        };
         unsafe {
             SetBkMode(self.dc, TRANSPARENT as i32);
         }
-        let wrapped = !notice.secondary.is_empty()
-            && draw_text(
-                self.dc,
-                &notice.secondary,
-                RECT {
-                    left: x,
-                    top: center + self.px(1),
-                    right,
-                    bottom: center + self.px(23),
-                },
-                self.px(14),
-                false,
-            );
-        let title_y = center
-            - self.px(if notice.secondary.is_empty() {
-                0
-            } else if wrapped {
-                19
-            } else {
-                11
-            });
+        let font_size = self.px(14);
         draw_text(
             self.dc,
             &notice.title,
             RECT {
                 left: x,
-                top: title_y - self.px(12),
-                right: label_end,
-                bottom: title_y + self.px(12),
+                top,
+                right,
+                bottom: top + self.px(20),
             },
-            self.px(17),
+            font_size,
             true,
+            false,
         );
-        // GDI may clear the alpha byte of every touched pixel, all of which
-        // are inside the fully opaque content area.
+        if !notice.secondary.is_empty() {
+            draw_text(
+                self.dc,
+                &notice.secondary,
+                RECT {
+                    left: x,
+                    top: self.px(PAD + 32),
+                    right,
+                    bottom: self.size.cy - self.px(PAD + 10),
+                },
+                font_size,
+                false,
+                wrapped,
+            );
+        }
+        // DrawText can clear alpha on touched pixels in the opaque text area.
         unsafe {
             GdiFlush();
         }
-        let top = self.px(PAD + 6) as usize;
-        let bottom = self.size.cy as usize - top;
-        for row in self.pixels().chunks_exact_mut(width).take(bottom).skip(top) {
+        let inset = self.px(PAD + 4) as usize;
+        let end = self.size.cy as usize - inset;
+        for row in self.pixels().chunks_exact_mut(width).take(end).skip(inset) {
             for pixel in &mut row[x as usize..right as usize] {
                 *pixel |= 0xff000000;
             }
         }
-        let side = self.px(44) as usize;
-        self.composite_tile((4, 3), right - self.px(36), title_y - self.px(22))?;
-        let left = self.px(PAD + 16) as usize;
-        let top = self.px(PAD + 18) as usize;
-        let mut base = Vec::with_capacity(side * side);
-        for row in self.pixels().chunks_exact(width).skip(top).take(side) {
-            base.extend_from_slice(&row[left..left + side]);
-        }
-        self.icon_base = base;
-        Some(())
+        self.composite_tile(
+            notice.symbol().icon(),
+            self.px(PAD + 22),
+            center - self.px(ICON) / 2,
+        )
     }
 
-    fn composite_tile(&mut self, tile: (usize, usize), x: i32, y: i32) -> Option<()> {
+    fn composite_tile(&mut self, tile: usize, x: i32, y: i32) -> Option<()> {
         let src = artwork()?;
-        let side = self.px(44) as usize;
+        let side = self.px(ICON) as usize;
         let stride = self.size.cx as usize;
         let dst = y as usize * stride + x as usize;
-        let first = TILE * (tile.1 * SHEET + tile.0);
+        let first = TILE * tile;
         // Box sampling at 100%, 125%, 150% and higher Windows display scales.
         let step = TILE as f32 / side as f32;
         let samples = |n: usize| {
@@ -350,35 +349,27 @@ impl Layer {
         Some(())
     }
 
-    fn animate(&mut self, step: usize) {
-        let tile = self.symbol.tile(step);
-        if self.last_tile == Some(tile) {
-            return;
-        }
-        let x = self.px(PAD + 16);
-        let y = self.px(PAD + 18);
-        let side = self.px(44) as usize;
-        let stride = self.size.cx as usize;
-        let base = std::mem::take(&mut self.icon_base);
-        for (row, old) in self
-            .pixels()
-            .chunks_exact_mut(stride)
-            .skip(y as usize)
-            .zip(base.chunks_exact(side))
-        {
-            row[x as usize..x as usize + side].copy_from_slice(old);
-        }
-        self.icon_base = base;
-        self.composite_tile(tile, x, y);
-        self.last_tile = Some(tile);
+    // Crop at the monitor's work area while the card slides in. Otherwise
+    // a monitor stacked above the game would see the rest of the window.
+    fn placement(&self, frame: Frame) -> (POINT, POINT, SIZE) {
+        let dy = ((self.size.cy - 2 * self.px(PAD)) as f32 * frame.offset).round() as i32;
+        let src = POINT {
+            x: 0,
+            y: (-dy).max(0).min(self.size.cy - 1),
+        };
+        let dst = POINT {
+            x: self.corner.x,
+            y: self.corner.y + dy.max(0),
+        };
+        let size = SIZE {
+            cx: self.size.cx,
+            cy: self.size.cy - src.y,
+        };
+        (src, dst, size)
     }
 
-    pub(super) fn show(&mut self, hwnd: HWND, frame: Frame) -> bool {
-        self.animate(frame.step);
-        let dst = POINT {
-            x: self.corner.x + self.px(frame.offset),
-            y: self.corner.y,
-        };
+    pub(super) fn show(&self, hwnd: HWND, frame: Frame) -> bool {
+        let (src, dst, size) = self.placement(frame);
         let blend = BLENDFUNCTION {
             BlendOp: 0,
             BlendFlags: 0,
@@ -390,9 +381,9 @@ impl Layer {
                 hwnd,
                 ptr::null_mut(),
                 &dst,
-                &self.size,
+                &size,
                 self.dc,
-                &POINT::default(),
+                &src,
                 0,
                 &blend,
                 ULW_ALPHA,
@@ -401,8 +392,7 @@ impl Layer {
     }
 }
 
-fn draw_text(dc: HDC, text: &str, mut rect: RECT, size: i32, title: bool) -> bool {
-    let utf16: Vec<_> = text.encode_utf16().collect();
+fn with_font(dc: HDC, size: i32, title: bool, action: impl FnOnce()) {
     let face = if title {
         windows_sys::w!("Segoe UI Semibold")
     } else {
@@ -426,23 +416,35 @@ fn draw_text(dc: HDC, text: &str, mut rect: RECT, size: i32, title: bool) -> boo
             face,
         );
         if font.is_null() {
-            return false;
+            action();
+            return;
         }
         let previous = SelectObject(dc, font);
-        let mut extent = SIZE::default();
-        let wrap = !title
-            && text.contains(' ')
-            && GetTextExtentPoint32W(dc, utf16.as_ptr(), utf16.len() as i32, &mut extent) != 0
-            && extent.cx > rect.right - rect.left;
-        let layout = if wrap {
-            let center = (rect.top + rect.bottom) / 2;
-            rect.top = center - extent.cy;
-            rect.bottom = center + extent.cy;
-            DT_WORDBREAK | DT_EDITCONTROL
-        } else {
-            DT_SINGLELINE | DT_VCENTER
-        };
-        SetTextColor(dc, if title { 0x00fffcf9 } else { 0x00e1d1c7 });
+        action();
+        SelectObject(dc, previous);
+        DeleteObject(font);
+    }
+}
+
+fn text_width(dc: HDC, text: &str, size: i32) -> i32 {
+    let utf16: Vec<_> = text.encode_utf16().collect();
+    let mut extent = SIZE::default();
+    with_font(dc, size, false, || unsafe {
+        GetTextExtentPoint32W(dc, utf16.as_ptr(), utf16.len() as i32, &mut extent);
+    });
+    extent.cx
+}
+
+fn draw_text(dc: HDC, text: &str, mut rect: RECT, size: i32, title: bool, wrap: bool) {
+    let utf16: Vec<_> = text.encode_utf16().collect();
+    let layout = if wrap {
+        DT_WORDBREAK | DT_EDITCONTROL
+    } else {
+        DT_SINGLELINE | DT_VCENTER
+    };
+    with_font(dc, size, title, || unsafe {
+        // COLORREF is 0x00bbggrr. Match --txt and --sub in ZPC-ui/app.css.
+        SetTextColor(dc, if title { 0x00ffffff } else { 0x00d0bfb6 });
         DrawTextW(
             dc,
             utf16.as_ptr(),
@@ -450,10 +452,7 @@ fn draw_text(dc: HDC, text: &str, mut rect: RECT, size: i32, title: bool) -> boo
             &mut rect,
             layout | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
-        SelectObject(dc, previous);
-        DeleteObject(font);
-        wrap
-    }
+    });
 }
 
 #[cfg(test)]
@@ -461,33 +460,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn motion_settles_without_polling_and_expires_on_time() {
+    fn one_transition_moves_the_whole_notification_then_sleeps() {
         let at = |t| Frame::at(t, 3600, true, None).unwrap();
-        let (first, mid, drawn) = (at(0), at(90), at(360));
-        assert!(first.offset > mid.offset && mid.offset > drawn.offset);
+        let (first, mid, drawn) = (at(0), at(75), at(MOVE));
+        assert_eq!((first.offset, first.alpha), (-1., 0));
+        assert!(first.offset < mid.offset && mid.offset < drawn.offset);
         assert!(first.alpha < mid.alpha && mid.alpha < drawn.alpha);
-        assert_eq!((drawn.alpha, drawn.offset, drawn.step), (255, 0, 15));
-        assert_eq!(drawn.next_ms, 3440 - 360);
-        for previous in [mid, drawn, at(3540)] {
+        assert_eq!((drawn.alpha, drawn.offset), (255, 0.));
+        assert_eq!(drawn.next_ms, 3600 - 2 * MOVE);
+        for previous in [mid, drawn, at(3460)] {
             let restart = Frame::at(0, 3600, true, Some(previous)).unwrap();
             assert_eq!(
                 (restart.offset, restart.alpha),
                 (previous.offset, previous.alpha)
             );
-            assert_eq!(restart.step, 0);
         }
-        assert!(at(3560).alpha < at(3440).alpha);
-        assert!(at(3560).offset > at(3440).offset);
+        let replace = Frame::at(0, 3600, true, Some(drawn)).unwrap();
+        assert_eq!(replace.next_ms, 3600 - MOVE);
+        assert!(at(3460).alpha < at(3350).alpha);
+        assert!(at(3460).offset < at(3350).offset);
         assert!(Frame::at(3600, 3600, true, None).is_none());
         assert!(Frame::at(5500, 3600, true, None).is_none());
         for t in [0, 70, 480, 3500, 3599] {
-            let frame = Frame::at(t, 3600, false, None).unwrap();
+            let frame = Frame::at(t, 3600, false, Some(mid)).unwrap();
             assert_eq!(
                 frame,
                 Frame {
                     alpha: 255,
-                    offset: 0,
-                    step: 15,
+                    offset: 0.,
                     next_ms: 3600 - t
                 }
             );
@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn scaled_windows_keep_the_icon_inside_and_do_not_redraw_the_label() {
+    fn card_is_centered_and_never_crosses_onto_the_monitor_above() {
         for (width, dpi) in [
             (272, 96),
             (320, 144),
@@ -516,34 +516,56 @@ mod tests {
                 secondary: "Any & all games 🐾".repeat(12),
             };
             let mut layer = Layer::new(&notice, bounds, dpi).unwrap();
-            assert!(
-                layer.corner.x >= bounds.left && layer.corner.x + layer.size.cx <= bounds.right
-            );
-            assert!(
-                layer.corner.y >= bounds.top && layer.corner.y + layer.size.cy <= bounds.bottom
-            );
-            layer.animate(0);
-            let start = layer.pixels().to_vec();
-            let stride = layer.size.cx as usize;
-            let (left, top, side) = (
-                layer.px(PAD + 16) as usize,
-                layer.px(PAD + 18) as usize,
-                layer.px(44) as usize,
-            );
-            layer.animate(15);
-            let end = layer.pixels();
-            assert_eq!(end[0], 0);
-            assert_ne!(start, end);
-            for (i, pixel) in end.iter().enumerate() {
+            for elapsed in (0..3600).step_by(5) {
+                let frame = Frame::at(elapsed, 3600, true, None).unwrap();
+                let (src, dst, size) = layer.placement(frame);
+                assert!(dst.x >= bounds.left && dst.x + size.cx <= bounds.right);
+                assert!(((dst.x - bounds.left) - (bounds.right - dst.x - size.cx)).abs() <= 1);
+                assert!(dst.y >= bounds.top && dst.y + size.cy <= bounds.bottom);
+                assert!(src.y >= 0 && size.cy > 0 && src.y + size.cy == layer.size.cy);
+            }
+            let pixels = layer.pixels();
+            assert_eq!(pixels[0], 0);
+            assert!(pixels.contains(&0xff181c28));
+            assert!(pixels.contains(&0xff2f9e44));
+            for pixel in pixels {
                 let [b, g, r, a] = pixel.to_le_bytes();
                 assert!(b <= a && g <= a && r <= a);
-                if *pixel != start[i] {
-                    assert!((left..left + side).contains(&(i % stride)));
-                    assert!((top..top + side).contains(&(i / stride)));
-                }
             }
-            layer.animate(0);
-            assert_eq!(layer.pixels(), start);
         }
+    }
+
+    #[test]
+    fn short_and_wrapped_messages_use_only_the_space_they_need() {
+        let bounds = RECT {
+            left: 0,
+            right: 1920,
+            top: 0,
+            bottom: 1080,
+        };
+        for (body, height) in [
+            ("", 48),
+            ("Elite Dangerous", 62),
+            (
+                "Several games are open. Switch to the game you want or select it in Capture.",
+                82,
+            ),
+        ] {
+            let notice = Notice {
+                title: "Replay saved".into(),
+                secondary: body.into(),
+            };
+            let layer = Layer::new(&notice, bounds, 96).unwrap();
+            assert_eq!(layer.size.cy, height + 2 * PAD);
+        }
+        assert!(Layer::new(
+            &Notice {
+                title: "Stopped".into(),
+                secondary: String::new()
+            },
+            RECT::default(),
+            96
+        )
+        .is_none());
     }
 }

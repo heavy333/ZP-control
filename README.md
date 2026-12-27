@@ -16,7 +16,7 @@
 
 ## Description
 
-ZP control is a Windows app for recording gameplay and sharing clips through your own [Zipline](https://github.com/diced/zipline) server. Save the last few seconds with a shortcut, or record the whole session and drop bookmarks as you play.
+ZP control is a Windows companion app for [Zipline](https://github.com/diced/zipline). Save an instant replay with a shortcut or record a full session and add bookmarks as you play. Trim your clips and share them through your own Zipline server.
 
 ![Six local clips in ZP control, with game names, durations and favorites](resources/Clips.png)
 

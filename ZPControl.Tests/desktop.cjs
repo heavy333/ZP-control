@@ -889,9 +889,12 @@ async function start() {
   await noGame.waitFor();
   assert.match(await noGame.innerText(), /No game found[\s\S]*Capture/);
   assert(await startReplay.evaluate(el => document.activeElement === el));
+  const firstNotice = await noGame.elementHandle();
   await startReplay.click();
   await page.waitForFunction(() => !capBusy);
   assert.equal(await noGame.count(), 1);
+  assert(await firstNotice.evaluate(el => el.isConnected), "Repeated errors keep the same banner");
+  await firstNotice.dispose();
   await page.emulateMedia({ reducedMotion: "reduce" });
   await clearFeedback();
   await page.evaluate(() => window.receiveZipline("replayFeedback", false));
@@ -899,6 +902,13 @@ async function start() {
   await savedNotice.waitFor();
   assert.match(await savedNotice.innerText(), /Replay saved/);
   assert.equal(await savedNotice.evaluate(el => el.getAnimations({subtree:true}).length), 0);
+  const position = await savedNotice.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return { top: rect.top, offset: rect.left + rect.width / 2 - innerWidth / 2, events: getComputedStyle(el).pointerEvents };
+  });
+  assert.equal(position.top, 16);
+  assert(Math.abs(position.offset) < 1, "Saved message is centered");
+  assert.equal(position.events, "none", "Controls remain usable behind the banner");
   await clearFeedback();
   replayErrorShown = null;
   await page.emulateMedia({ reducedMotion: "no-preference" });

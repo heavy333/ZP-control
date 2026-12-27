@@ -791,7 +791,6 @@ mod tests {
             }
         );
         let unknown = CaptureInfo::from_capture(&capture("")).unwrap();
-        // The permanent brand line already identifies ZP control.
         assert!(Notice::saved(&unknown).secondary.is_empty());
     }
 

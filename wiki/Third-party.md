@@ -12,6 +12,6 @@ ZP control is distributed under the [MIT license](../LICENSE.txt). Third-party s
 
 ZP control runs FFmpeg and FFprobe as separate programs. Each Windows package includes the unmodified executables from [Gyan's 9.1 essentials build](https://github.com/GyanD/codexffmpeg/releases/tag/9.1). The build uses GPLv3. Its license is in `media/LICENSE` and the build configuration and library versions are in `media/README.txt`.
 
-[Download the FFmpeg source archive](https://github.com/heavy333/ZP-control/releases/download/v0.2.1/FFmpeg-9.1-source.tar.gz) or browse [the corresponding FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/74e4393595cf2b5857f0da925c4e0dd74ea306e5). See [Gyan's build information](https://www.gyan.dev/ffmpeg/builds/) for upstream details.
+[Download the FFmpeg source archive](https://github.com/heavy333/ZP-control/releases/download/v0.2.2/FFmpeg-9.1-source.tar.gz) or browse [the corresponding FFmpeg revision](https://github.com/FFmpeg/FFmpeg/tree/74e4393595cf2b5857f0da925c4e0dd74ea306e5). See [Gyan's build information](https://www.gyan.dev/ffmpeg/builds/) for upstream details.
 
 [Wiki](Home.md)

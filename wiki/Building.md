@@ -38,7 +38,7 @@ npm ci
 npm test
 ```
 
-`npm run assets` regenerates the Lucide icons, notification frames, Inter font and Windows icon files from the pinned packages and `resources/mark.svg`.
+`npm run assets` regenerates the Lucide icons, notification artwork, Inter font and Windows icon files from the pinned packages and `resources/mark.svg`.
 
 The desktop integration suite runs on Linux using a debug Rust bridge, a loopback Zipline fixture, Chromium, FFmpeg and FFprobe. Set `CHROMIUM` if the browser is outside `/usr/bin/chromium`. Use an isolated test environment with synthetic media.
 

@@ -1760,10 +1760,14 @@ button.liked:hover {
   width: 15px !important;
   height: 15px !important;
 }
+/* Match the top-center notifications in Zipline's Dark Blue theme.
+   The native overlay uses the same dimensions, artwork and timing. */
 #toasts {
   position: fixed;
-  right: 20px;
-  bottom: 18px;
+  inset-inline: 0;
+  top: 16px;
+  margin-inline: auto;
+  width: min(440px, calc(100vw - 32px));
   z-index: 4000;
   display: grid;
   gap: 8px;
@@ -1777,74 +1781,50 @@ button.liked:hover {
   clip-path: inset(50%);
 }
 .toast {
-  --signal: #64e8c2;
-  justify-self: end;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  max-width: min(440px, calc(100vw - 40px));
-  overflow-wrap: anywhere;
+  gap: 16px;
+  padding: 10px 20px 10px 22px;
+  min-width: 0;
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--txt);
+  box-shadow: 0 1px 3px #0003, 0 5px 14px #0003;
+  font: 14px/20px "Segoe UI", Inter, sans-serif;
   white-space: pre-line;
-  font-size: 13px;
-  font-weight: 500;
-  color: #f9fcff;
-  background:
-    radial-gradient(150px 105px at 34px 40%, color-mix(in srgb, var(--signal) 13%, transparent), transparent),
-    linear-gradient(#161a28, #101422);
-  border: 1px solid color-mix(in srgb, var(--signal) 18%, #303545);
-  border-radius: 14px;
-  box-shadow: 0 5px 16px #0005, inset 0 1px #ffffff08;
-}
-.toast svg {
-  color: var(--signal);
-  flex-shrink: 0;
-}
-.toast.bad { --signal: #ffad84; }
-.toast.game { --signal: #ffbf78; }
-.toast.pending { --signal: #adb6ff; }
-.toast:has(.toastSymbol) {
-  gap: 14px;
-  width: min(356px, calc(100vw - 40px));
-  min-height: 80px;
-  font-weight: 400;
-  color: #c7d1e1;
+  overflow-wrap: anywhere;
 }
 .toast strong {
   display: block;
-  font-weight: 640;
-  color: #f9fcff;
-  font-size: 15px;
+  color: var(--txt);
+  font-weight: 600;
   margin-bottom: 2px;
 }
-.toastSymbol {
-  flex: 0 0 44px;
-  height: 44px;
-  background: url(/banners.png) -660px 0 / 704px 176px no-repeat;
+.toast:has(strong) {
+  color: var(--sub);
 }
-.toast.game .toastSymbol { background-position-y: -44px; }
-.toast.bad .toastSymbol { background-position: -44px -132px; }
+.toastSymbol {
+  flex: 0 0 28px;
+  height: 28px;
+  background: url(/banners.png) 0 0 / 196px 28px no-repeat;
+}
+.toast.game .toastSymbol { background-position-x: -28px; }
+.toast.pending .toastSymbol { background-position-x: -56px; }
+.toast.bad .toastSymbol { background-position-x: -112px; }
+.toast.info .toastSymbol { background-position-x: -168px; }
 @media (prefers-reduced-motion: no-preference) {
   .toast {
-    animation: noticeIn 240ms cubic-bezier(.16, .9, .3, 1);
+    animation: noticeIn 250ms cubic-bezier(.51,.3,0,1.21);
   }
   .toast.leaving {
-    animation: noticeOut 160ms ease-in forwards;
-  }
-  .toast:is(.game, .saved) .toastSymbol {
-    animation: noticeStroke 360ms steps(15, end);
+    animation: noticeOut 250ms cubic-bezier(.51,.3,0,1.21) forwards;
   }
 }
 @keyframes noticeIn {
-  from { opacity: .18; transform: translateX(18px); }
-  to { opacity: 1; transform: translateX(0); }
+  from { opacity: 0; transform: translateY(-100%); }
 }
 @keyframes noticeOut {
-  to { opacity: 0; transform: translateX(12px); }
-}
-@keyframes noticeStroke {
-  from { background-position-x: 0; }
-  to { background-position-x: -660px; }
+  to { opacity: 0; transform: translateY(-100%); }
 }
 .loading {
   display: flex;

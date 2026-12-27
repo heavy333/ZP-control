@@ -35,4 +35,4 @@ const frames = [16, 24, 32, 48, 64, 128, 256].map((value) =>
 );
 fs.writeFileSync(resources + "mark.png", frames.at(-1));
 fs.writeFileSync(resources + "mark.ico", await pngToIco(frames));
-fs.writeFileSync(dir + "banners.png", bannerAtlas(icons, svg));
+fs.writeFileSync(dir + "banners.png", bannerAtlas(icons));
