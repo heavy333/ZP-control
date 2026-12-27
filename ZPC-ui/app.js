@@ -4097,7 +4097,10 @@ async function capturePage(preserveDraft = true) {
           <div class="liveSummaryRow"><span>Quality</span><strong>${esc(cc.height)}p · ${esc(cc.fps)} fps</strong></div>
           <details id="liveAdvanced" class="advanced"><summary>Advanced settings</summary>
           <div class="liveSummaryRow"><span>Bitrate</span><strong>${esc(cc.mbps)} Mb/s</strong></div>
-          <div class="liveSummaryRow"><span>Encoder</span><strong>${esc(encoderName[capture.encoder] || capture.encoder)}</strong></div></details>
+          <div class="liveSummaryRow"><span>Encoder</span><strong>${esc(encoderName[capture.encoder] || capture.encoder)}</strong></div>
+          ${capture.pipeline ? `<div class="liveSummaryRow"><span>Frame conversion</span><strong>${capture.pipeline === "yuv420p" ? "CPU" : "GPU"}</strong></div>` : ""}
+          ${capture.replay && capture.buffer ? `<div class="liveSummaryRow"><span>Replay buffer</span><strong>${capture.buffer === "memory" ? "RAM" : "Disk"} · ${esc(bufferSeconds)}s</strong></div>` : ""}
+          </details>
           <div class="liveSummaryRow"><span>Audio</span><strong>${esc(audio)}</strong></div>
           <div class="liveSummaryRow"><span>Cursor</span><strong>${cc.cursor ? "Included" : "Hidden"}</strong></div>
         </div></div>

@@ -910,6 +910,8 @@ async function start() {
     window.receiveZipline("capture", {
       ...capture,
       replay: true,
+      buffer: "memory",
+      pipeline: "d3d11",
       bookmarks: [],
       config: { ...capture.config, replay: true },
     }),
@@ -918,6 +920,8 @@ async function start() {
     await $(selector + '[data-act="replay"]').waitFor({ state: "visible" });
   assert.equal(await $('[data-act="bookmark"]').count(), 0);
   assert.match(await $('header [data-act="replay"]').innerText(), /Share last 30s/);
+  assert.match(await $("#liveAdvanced").textContent(), /Replay buffer\s*RAM · 30s/);
+  assert.match(await $("#liveAdvanced").textContent(), /Frame conversion\s*GPU/);
   const restoredReplay = await page.evaluate(() => {
     const original = S.jobs;
     const running = recordTimer !== null;
@@ -1161,20 +1165,40 @@ async function start() {
   assert.equal(await $("#confirmDelete").textContent(), "Delete both copies");
   const confirmedToken = deletePlan.token;
   await $("#confirmDelete").click();
-  await $(".empty").waitFor();
-  assert.deepEqual(deleteRequests, [
+  const windows = process.platform === "win32";
+  // A Windows file handle is required to safely delete a linked local copy.
+  // The Linux debug bridge must reject this before it touches the remote.
+  if (!windows) await $(".toast.bad").filter({ hasText: /Cannot lock this video|requires Windows/ }).waitFor();
+  else await $(".empty").waitFor();
+  assert.deepEqual(deleteRequests.splice(0), [
     ["deleteVideo", { ...target, confirmed: true, token: confirmedToken, copies: "both" }],
   ]);
+  if (!windows) {
+    assertCopiesIntact();
+    await openDelete();
+    const remoteToken = deletePlan.token;
+    await $("#confirmDelete").click();
+    await $(".empty").waitFor();
+    assert.deepEqual(deleteRequests.splice(0), [
+      ["deleteVideo", { ...target, confirmed: true, token: remoteToken, copies: "remote" }],
+    ]);
+  }
   assert.deepEqual(calls.filter((s) => s.startsWith("DELETE")), ["DELETE /api/user/files/file-id"]);
   assert(sourcePresentAtDelete, "Linked local removal must follow the cloud DELETE");
-  assert.equal(fs.existsSync(input), false, "Deleting the linked video must remove the local file");
   const remaining = await result("model");
-  assert(!remaining.library.some((f) => f.name === path.basename(input)));
+  const original = remaining.library.find((f) => f.name === path.basename(input));
+  if (windows) {
+    assert.equal(fs.existsSync(input), false, "Deleting the linked video must remove the local file");
+    assert(!original);
+    // Recreate only the generated QA sample for the later edit and highlight tests.
+    fs.writeFileSync(input, sourceBytes, { flag: "wx" });
+    const [restored] = await result("import");
+    await page.waitForFunction((id) => S.library.some((f) => f.id === id && !f.share), restored.id);
+  } else {
+    assert(original && !original.share, "Deleting only the cloud copy must unlink the local source");
+    assert(sourceBytes.equals(fs.readFileSync(input)));
+  }
   assert(fs.readFileSync(out).equals(sampleBytes), "A separate export must survive linked deletion");
-  // Recreate only the generated QA sample for the later edit and highlight tests.
-  fs.writeFileSync(input, sourceBytes, { flag: "wx" });
-  const [restored] = await result("import");
-  await page.waitForFunction((id) => S.library.some((f) => f.id === id && !f.share), restored.id);
   assert(requestCount >= 3);
   assert.equal(calls.filter((s) => s.includes("/preview-status")).length, 2);
   console.log(
