@@ -1,0 +1,529 @@
+//! WASAPI loopback and microphone are kept separate through the capture file.
+use crate::media::Cancel;
+use anyhow::{bail, Context, Result};
+use cpal::{
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+    SampleFormat, Stream,
+};
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Write,
+    mem::{size_of, ManuallyDrop},
+    process::ChildStdin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use win_api::{
+    core::{Interface, Ref},
+    Win32::{
+        Media::Audio::{
+            ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+            IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+            IAudioCaptureClient, IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS,
+            AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
+        },
+        System::{
+            Com::{
+                CoInitializeEx, CoUninitialize, BLOB, COINIT_MULTITHREADED,
+                StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0},
+            },
+            Variant::VT_BLOB,
+        },
+    },
+};
+use windows_core::{HRESULT, IUnknown};
+type Frames = Arc<Mutex<VecDeque<[i16; 2]>>>;
+enum Source {
+    Cpal { _stream: Stream },
+    Process(ProcessCapture),
+}
+struct Input {
+    source: Source,
+    queue: Frames,
+    failed: Arc<AtomicBool>,
+    step: f64,
+    phase: f64,
+}
+fn named_devices(
+    devices: impl Iterator<Item = cpal::Device>,
+) -> Result<Vec<(String, cpal::Device)>> {
+    Ok(devices
+        .filter_map(|device| {
+            let name = device.name().ok()?;
+            (!name.is_empty()).then_some((name, device))
+        })
+        .collect())
+}
+
+fn selectable_names<T>(devices: &[(String, T)]) -> Vec<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (name, _) in devices {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(name, count)| !name.is_empty() && *count == 1)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+fn exact_device<T>(
+    devices: Vec<(String, T)>,
+    requested: &str,
+    direction: &str,
+) -> Result<T> {
+    let mut matches = devices
+        .into_iter()
+        .filter(|(name, _)| name.as_str() == requested);
+    let Some((_, device)) = matches.next() else {
+        bail!("The selected audio {direction} device is unavailable. Refresh the device list and choose it again.");
+    };
+    if matches.next().is_some() {
+        bail!("The selected audio {direction} device name is ambiguous. Rename it in Windows Sound settings or choose another device.");
+    }
+    Ok(device)
+}
+
+pub fn devices() -> Result<serde_json::Value> {
+    let host = cpal::default_host();
+    let inputs = named_devices(host.input_devices()?)?;
+    let outputs = named_devices(host.output_devices()?)?;
+    Ok(serde_json::json!({
+        "inputs": selectable_names(&inputs),
+        "outputs": selectable_names(&outputs),
+    }))
+}
+
+impl Input {
+    fn open(loopback: bool, device_name: &str) -> Result<Self> {
+        let host = cpal::default_host();
+        let (device, config) = if loopback {
+            let d = if device_name.is_empty() {
+                host.default_output_device().context(
+                    "Choose speakers or headphones in Windows Sound settings, or turn off System audio.",
+                )?
+            } else {
+                exact_device(
+                    named_devices(host.output_devices()?)?,
+                    device_name,
+                    "output",
+                )?
+            };
+            let c = d.default_output_config()?;
+            (d, c)
+        } else {
+            let d = if device_name.is_empty() {
+                host.default_input_device().context(
+                    "Choose a microphone in Windows Sound settings, or turn off Microphone.",
+                )?
+            } else {
+                exact_device(
+                    named_devices(host.input_devices()?)?,
+                    device_name,
+                    "input",
+                )?
+            };
+            let c = d.default_input_config()?;
+            (d, c)
+        };
+        let channels = config.channels() as usize;
+        let rate = config.sample_rate().0;
+        let queue: Frames = Default::default();
+        let failed = Arc::new(AtomicBool::new(false));
+        let err = failed.clone();
+        let on_error = move |_: cpal::StreamError| {
+            err.store(true, Ordering::Relaxed);
+        };
+        let buffer = queue.clone();
+        macro_rules! callback {
+            ($ty:ty,$to:expr) => {{
+                move |samples: &[$ty], _: &cpal::InputCallbackInfo| {
+                    let mut buf = buffer.lock();
+                    for s in samples.chunks_exact(channels) {
+                        let left = ($to)(s[0]);
+                        let right = if channels > 1 { ($to)(s[1]) } else { left };
+                        buf.push_back([left, right]);
+                    }
+                    let over = buf.len().saturating_sub(rate as usize / 3);
+                    buf.drain(..over);
+                }
+            }};
+        }
+        let stream = match config.sample_format() {
+            SampleFormat::F32 => device.build_input_stream(
+                &config.config(),
+                callback!(f32, |f: f32| (f * 32767.) as i16),
+                on_error,
+                None,
+            )?,
+            SampleFormat::I16 => device.build_input_stream(
+                &config.config(),
+                callback!(i16, |v: i16| v),
+                on_error,
+                None,
+            )?,
+            SampleFormat::I32 => device.build_input_stream(
+                &config.config(),
+                callback!(i32, |v: i32| (v >> 16) as i16),
+                on_error,
+                None,
+            )?,
+            SampleFormat::U16 => device.build_input_stream(
+                &config.config(),
+                callback!(u16, |v: u16| (v as i32 - 32768) as i16),
+                on_error,
+                None,
+            )?,
+            _ => bail!(
+                "ZP control can't use this audio format. Try 16-bit audio in Windows Sound settings."
+            ),
+        };
+        stream.play()?;
+        Ok(Self {
+            source: Source::Cpal { _stream: stream },
+            queue,
+            failed,
+            step: rate as f64 / 48000.,
+            phase: 0.,
+        })
+    }
+    fn open_process(pid: u32) -> Result<Self> {
+        let process = ProcessCapture::open(pid)?;
+        Ok(Self {
+            source: Source::Process(process),
+            queue: Default::default(),
+            failed: Arc::new(AtomicBool::new(false)),
+            step: 1.,
+            phase: 0.,
+        })
+    }
+    fn block(&mut self, out: &mut [[i16; 2]; 480]) -> Result<()> {
+        if let Source::Process(process) = &mut self.source {
+            process.poll(&self.queue)?;
+        }
+        let mut q = self.queue.lock();
+        for frame in out {
+            let a = q.front().copied().unwrap_or_default();
+            let b = q.get(1).copied().unwrap_or(a);
+            for c in 0..2 {
+                frame[c] = (a[c] as f64 + (b[c] as f64 - a[c] as f64) * self.phase) as i16
+            }
+            self.phase += self.step;
+            while self.phase >= 1. {
+                q.pop_front();
+                self.phase -= 1.
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ComApartment;
+impl ComApartment {
+    fn new() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
+            .context("Windows couldn't prepare game audio. Restart ZP control and try again.")?;
+        Ok(Self)
+    }
+}
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+#[win_api::core::implement(IActivateAudioInterfaceCompletionHandler)]
+struct Handler {
+    completed: std::sync::mpsc::Sender<()>,
+}
+#[allow(non_snake_case)]
+impl IActivateAudioInterfaceCompletionHandler_Impl for Handler_Impl {
+    fn ActivateCompleted(
+        &self,
+        _: Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> win_api::core::Result<()> {
+        let _ = self.completed.send(());
+        Ok(())
+    }
+}
+
+struct ProcessCapture {
+    // Release the capture interface before its client and the COM apartment.
+    capture: IAudioCaptureClient,
+    client: IAudioClient,
+    _com: ComApartment,
+}
+impl ProcessCapture {
+    fn open(pid: u32) -> Result<Self> {
+        let com = ComApartment::new()?;
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        // The activation blob points at stack memory. Neither PROPVARIANT layer may clear it.
+        let mut inner: ManuallyDrop<PROPVARIANT_0_0> =
+            ManuallyDrop::new(unsafe { std::mem::zeroed() });
+        inner.vt = VT_BLOB;
+        inner.Anonymous.blob = BLOB {
+            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+            pBlobData: &mut params as *mut _ as *mut u8,
+        };
+        let variant = ManuallyDrop::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 { Anonymous: inner },
+        });
+        let (completed, rx) = std::sync::mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Handler { completed }.into();
+        let async_op: IActivateAudioInterfaceAsyncOperation = unsafe {
+            ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                &IAudioClient::IID,
+                Some(&*variant),
+                &handler,
+            )
+        }
+        .context("Windows couldn't open game audio. Game audio only needs Windows build 20348 or later.")?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .context("Windows took too long to start game audio. Try again.")?;
+        let mut hr = HRESULT(0);
+        let mut activated: Option<IUnknown> = None;
+        unsafe { async_op.GetActivateResult(&mut hr, &mut activated) }
+            .context("Windows couldn't start game audio. Select the game window again.")?;
+        hr.ok()
+            .context("Windows couldn't start game audio. Game audio only needs Windows build 20348 or later.")?;
+        let client = activated
+            .context("Windows didn't provide game audio. Check that the game is still running.")?
+            .cast::<IAudioClient>()
+            .context("ZP control couldn't use the game's audio. Select the game window again.")?;
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 48_000 * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                1_000_000,
+                0,
+                &format,
+                None,
+            )
+        }
+        .context("Windows couldn't set up game audio. Check your Windows Sound settings.")?;
+        let capture = unsafe { client.GetService::<IAudioCaptureClient>() }
+            .context("ZP control couldn't access game audio. Select the game window again.")?;
+        let result = Self {
+            capture,
+            client,
+            _com: com,
+        };
+        unsafe { result.client.Start() }.context("Couldn't record game audio. Check that the game is still running.")?;
+        Ok(result)
+    }
+
+    fn poll(&self, queue: &Frames) -> Result<()> {
+        let mut q = queue.lock();
+        loop {
+            let available = unsafe { self.capture.GetNextPacketSize()? };
+            if available == 0 {
+                break;
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0;
+            let mut flags = 0;
+            unsafe {
+                self.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?
+            };
+            if frames == 0 {
+                // WASAPI can report an empty buffer without handing out a packet.
+                break;
+            }
+            if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
+                q.extend(std::iter::repeat([0, 0]).take(frames as usize));
+            } else {
+                let pcm = data.cast::<[i16; 2]>();
+                if pcm.is_null()
+                    || !pcm.is_aligned()
+                    || frames as usize > isize::MAX as usize / size_of::<[i16; 2]>()
+                {
+                    unsafe { self.capture.ReleaseBuffer(frames)? };
+                    bail!("ZP control couldn't read the game's audio. Try recording again.");
+                }
+                // The client requested stereo PCM16. WASAPI owns these frames until release.
+                let samples = unsafe { std::slice::from_raw_parts(pcm, frames as usize) };
+                q.extend(samples.iter().copied());
+            }
+            unsafe { self.capture.ReleaseBuffer(frames)? };
+            let over = q.len().saturating_sub(16_000);
+            q.drain(..over);
+        }
+        Ok(())
+    }
+}
+impl Drop for ProcessCapture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+fn validate_audio_route(system: bool, game_pid: Option<u32>) -> Result<()> {
+    match game_pid {
+        Some(0) => bail!("Select a running game window to record its audio."),
+        Some(_) if !system => bail!("Turn on System audio to record just the game."),
+        _ => Ok(()),
+    }
+}
+
+// A bounded, clocked PCM stream keeps a silent desktop in sync with the mic.
+// CPAL streams remain on the thread that opened them.
+pub fn feed(
+    mut pipe: ChildStdin,
+    system: bool,
+    mic: bool,
+    stop: Cancel,
+    problem: Arc<Mutex<String>>,
+    game_pid: Option<u32>,
+    mic_device: String,
+    output_device: String,
+) -> Result<()> {
+    validate_audio_route(system, game_pid)?;
+    let (ready, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut inputs = Vec::new();
+        if system {
+            let input = match game_pid {
+                Some(pid) => Input::open_process(pid),
+                None => Input::open(true, &output_device),
+            };
+            match input {
+                Ok(input) => inputs.push(input),
+                Err(e) => {
+                    let _ = ready.send(Err(format!("{e:#}")));
+                    return;
+                }
+            }
+        }
+        if mic {
+            match Input::open(false, &mic_device) {
+                Ok(input) => inputs.push(input),
+                Err(e) => {
+                    let _ = ready.send(Err(e.to_string()));
+                    return;
+                }
+            }
+        }
+        let _ = ready.send(Ok(()));
+        let mut pcm = vec![[[0_i16; 2]; 480]; inputs.len()];
+        let mut raw = Vec::with_capacity(480 * 4 * inputs.len());
+        let tick = Duration::from_millis(10);
+        let mut next = Instant::now() + Duration::from_millis(35);
+        while !stop.load(Ordering::Acquire) {
+            let t = Instant::now();
+            if next > t {
+                thread::sleep(next - t)
+            }
+            next += tick;
+            if next + Duration::from_millis(500) < t {
+                next = t
+            }
+            for (i, s) in inputs.iter_mut().enumerate() {
+                if s.failed.load(Ordering::Relaxed) {
+                    *problem.lock()="Audio device disconnected. Check Windows sound settings before recording again.".to_string();
+                    return;
+                }
+                if let Err(e) = s.block(&mut pcm[i]) {
+                    *problem.lock() = format!("ZP control stopped recording audio. {e:#}");
+                    return;
+                }
+            }
+            raw.clear();
+            for frame in 0..480 {
+                for channel in &pcm {
+                    for sample in channel[frame] {
+                        raw.extend_from_slice(&sample.to_le_bytes());
+                    }
+                }
+            }
+            if pipe.write_all(&raw).is_err() {
+                break;
+            }
+        }
+    });
+    let r = rx
+        .recv_timeout(Duration::from_secs(8))
+        .context("The audio device didn't respond. Check your Windows Sound settings and try again.")?;
+    r.map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exact_device, selectable_names, validate_audio_route};
+
+    #[test]
+    fn zero_pid_cannot_select_system_loopback() {
+        assert!(validate_audio_route(true, Some(0)).is_err());
+        assert!(validate_audio_route(false, Some(0)).is_err());
+    }
+
+    #[test]
+    fn game_pid_requires_system_audio() {
+        assert!(validate_audio_route(false, Some(42)).is_err());
+        assert!(validate_audio_route(true, Some(42)).is_ok());
+    }
+
+    #[test]
+    fn no_game_pid_allows_system_or_mic_only() {
+        assert!(validate_audio_route(true, None).is_ok());
+        assert!(validate_audio_route(false, None).is_ok());
+    }
+
+    #[test]
+    fn device_list_omits_empty_and_ambiguous_names() {
+        let devices = vec![
+            ("Mic".to_string(), 1),
+            ("Mic".to_string(), 2),
+            ("Line".to_string(), 3),
+            (String::new(), 4),
+        ];
+        assert_eq!(selectable_names(&devices), vec!["Line".to_string()]);
+    }
+
+    #[test]
+    fn exact_device_requires_one_case_sensitive_match() {
+        let devices = vec![("Mic".to_string(), 1), ("Other".to_string(), 2)];
+        assert_eq!(exact_device(devices, "Mic", "input").unwrap(), 1);
+        assert!(exact_device(vec![("Mic".to_string(), 1)], "mic", "input").is_err());
+    }
+
+    #[test]
+    fn exact_device_rejects_missing_and_ambiguous_names() {
+        assert!(exact_device(vec![("Mic".to_string(), 1)], "Missing", "input").is_err());
+        assert!(exact_device(
+            vec![("Mic".to_string(), 1), ("Mic".to_string(), 2)],
+            "Mic",
+            "input"
+        )
+        .is_err());
+    }
+}

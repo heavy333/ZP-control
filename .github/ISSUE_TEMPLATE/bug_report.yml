@@ -1,0 +1,35 @@
+name: Bug report
+description: Something in ZP control did not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: This report is public. Remove tokens, private links, file paths and personal clips.
+  - type: input
+    id: version
+    attributes:
+      label: ZP control version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      description: Run winver to find the build number.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Where did you start and what did you click or press?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results
+      description: Include the exact error text after removing private details.
+    validations:
+      required: true

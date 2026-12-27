@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setup and troubleshooting
+    url: https://github.com/HelpMePleasepls/ZP-control/blob/main/wiki/Home.md
+    about: See the guides for capture, editing and sharing.
+  - name: Private security report
+    url: https://github.com/HelpMePleasepls/ZP-control/security/advisories/new
+    about: Use a private report for a vulnerability.

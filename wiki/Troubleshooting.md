@@ -1,0 +1,31 @@
+# Troubleshooting
+
+## The app will not open
+
+Extract the complete Windows ZIP. Make sure `ZP control.exe`, `WebView2Loader.dll` and the `media` folder are together. Install or repair the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if necessary. Check the system tray for another running copy.
+
+From PowerShell in the extracted folder, run the offline check.
+
+```powershell
+& '.\ZP control.exe' --self-check
+```
+
+Read `%LOCALAPPDATA%\Zipline Desktop\Self-check.txt`. This check creates a sample clip, tests the media tools and generates a thumbnail. It skips your screen, microphone, app window and Zipline server.
+
+## Replay cannot find the game
+
+Bring the game window into focus. If detection still misses it, open **Capture > Add game** and choose the game executable. You can also pick the window manually. Check **Settings > Shortcuts** for conflicts with other apps.
+
+## Audio is missing
+
+Use **Preview edit** to hear the final mix. The source player may only play one track. In Capture, check that the correct microphone and output are selected, then choose **Refresh devices** and **Save changes**. If game audio is unavailable on your Windows version, system audio can include sounds from other apps.
+
+## An upload needs attention
+
+Open **Transfers > Needs attention**. Check the account, connection and file size before retrying. If verification fails after an upload, check Library for an existing copy first. A server that processes videos can change the bytes.
+
+## Report a problem
+
+[Open an issue](https://github.com/HelpMePleasepls/ZP-control/issues/new/choose) with your Windows version, app version and steps to reproduce it. Remove tokens, private URLs, local paths and identifying details from any logs or images.
+
+[Wiki](Home.md)

@@ -1,0 +1,23 @@
+{
+  "name": "zp-control-tools",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Optional developer fixtures and checks for ZP control",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "assets": "node tools/assets.mjs",
+    "test": "node --test ZPControl.Tests/plan.cjs ZPControl.Tests/replay-start.cjs",
+    "test:desktop": "node ZPControl.Tests/desktop.cjs",
+    "fixture": "node ZPControl.Tests/fixture.cjs"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "6.0.0",
+    "@resvg/resvg-js": "2.6.2",
+    "lucide-static": "1.96.0",
+    "playwright-core": "1.66.1",
+    "png-to-ico": "3.0.2"
+  },
+  "license": "MIT"
+}

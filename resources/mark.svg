@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="mark-title">
+  <title id="mark-title">ZP control</title>
+  <defs>
+    <linearGradient id="mark-gradient" gradientUnits="userSpaceOnUse" x1="98" y1="206" x2="403" y2="360">
+      <stop offset="0" stop-color="#b17cf7"/>
+      <stop offset="1" stop-color="#56abe2"/>
+    </linearGradient>
+  </defs>
+  <circle cx="256" cy="256" r="256" fill="#121317"/>
+  <g fill="url(#mark-gradient)" fill-rule="evenodd">
+    <path d="M93.41 197.07H174.41V216.69L116.18 281.4H177.47V300.3H89.63V279.06L146.06 215.88H93.41Z"/>
+    <path d="M200.6 196.8H222.38V215.7C222.38 202.2 236.6 195 257.12 195C284.84 195 306.8 216.96 306.8 248.46C306.8 279.96 284.84 302.1 257.12 302.1C236.6 302.1 222.38 294.9 222.38 284.64V338.1H200.6Z M222.11 248.46A31.41 34.2 0 1 0 284.93 248.46A31.41 34.2 0 1 0 222.11 248.46Z"/>
+    <path d="M422.45 219.38A53 53.55 0 1 0 422.45 277.72L404.33 267.18A31.4 34.2 0 1 1 404.33 229.92Z"/>
+  </g>
+</svg>

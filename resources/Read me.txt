@@ -1,0 +1,28 @@
+ZP control 0.1.0
+Windows 10 and 11, x64
+
+Extract the entire folder, then open ZP control.exe. Leave WebView2Loader.dll
+and the media folder next to it. This build is unsigned.
+
+Open Capture and check your microphone settings before starting. The microphone
+is on by default. From a recognized game, use Ctrl+Shift+F8 to start replay,
+Ctrl+Shift+F10 to save a clip and Ctrl+Shift+F9 to stop. With replay off,
+Ctrl+Shift+F9 starts or stops a full recording.
+
+Local recording and editing work offline. To upload, open Settings and connect
+to your own Zipline server. Saved replays and exported highlights can upload
+automatically, including clips waiting from an offline session. Check Settings
+> Sharing before connecting. By default, eligible local copies are removed
+after verification. A full recording stays local until you share it.
+
+For an offline check, run this in PowerShell from the extracted folder.
+& '.\ZP control.exe' --self-check
+
+Guide: https://github.com/HelpMePleasepls/ZP-control/tree/main/wiki
+Source: https://github.com/HelpMePleasepls/ZP-control/tree/v0.1.0
+
+ZP control is distributed under the MIT license. See LICENSE.txt and licenses.
+The separate FFmpeg and FFprobe programs come from Gyan's FFmpeg 9.1 essentials
+build. See media/LICENSE and media/README.txt for their license, build settings
+and component versions. The matching FFmpeg source archive is available at
+https://github.com/HelpMePleasepls/ZP-control/releases/download/v0.1.0/FFmpeg-9.1-source.tar.gz

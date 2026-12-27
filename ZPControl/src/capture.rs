@@ -1,0 +1,1859 @@
+use crate::{
+    core::{now, safe_name, uid, Core},
+    media::{command, copy_unique, run, Cancel, Temp, Tools},
+};
+use anyhow::{bail, ensure, Context, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{atomic::Ordering, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+fn default_seconds() -> u32 {
+    30
+}
+
+fn deserialize_seconds<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_else(default_seconds))
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Config {
+    pub source: String,
+    pub source_name: String,
+    pub game: String,
+    pub fps: u32,
+    pub height: u32,
+    pub mbps: u32,
+    #[serde(default = "default_seconds", deserialize_with = "deserialize_seconds")]
+    pub seconds: u32,
+    #[serde(skip)]
+    pub buffer_seconds: u32,
+    pub system: bool,
+    #[serde(default)]
+    pub game_only: bool,
+    pub mic: bool,
+    #[serde(default)]
+    pub mic_device: String,
+    #[serde(default)]
+    pub output_device: String,
+    pub cursor: bool,
+    pub encoder: String,
+    pub replay: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            source_name: String::new(),
+            game: String::new(),
+            fps: 60,
+            height: 1080,
+            mbps: 14,
+            seconds: 30,
+            buffer_seconds: 0,
+            system: true,
+            game_only: false,
+            mic: false,
+            mic_device: String::new(),
+            output_device: String::new(),
+            cursor: true,
+            encoder: "auto".into(),
+            replay: false,
+        }
+    }
+}
+const MAX_BUFFER_SECONDS: u32 = 300;
+const MAX_BOOKMARKS: usize = 200;
+const BOOKMARK_DEBOUNCE: f64 = 0.5;
+
+fn buffer_budget(seconds: u32, settings: &Value) -> u32 {
+    [
+        ("replay15Key", 15),
+        ("replay30Key", 30),
+        ("replay60Key", 60),
+    ]
+    .into_iter()
+    .filter(|(key, _)| {
+        settings
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+    .fold(seconds, |budget, (_, seconds)| budget.max(seconds))
+    .min(MAX_BUFFER_SECONDS)
+}
+
+fn select_replay_rows(
+    rows: &[Segment],
+    event: f64,
+    seconds: u32,
+    strict: bool,
+) -> Result<Vec<Segment>> {
+    ensure!(!rows.is_empty(), "No video is available for this replay yet.");
+    ensure!(event.is_finite() && seconds > 0, "Invalid replay length.");
+    let cut = event - seconds as f64;
+    let selected = rows
+        .iter()
+        .filter(|row| row.end > cut && row.start < event + 0.001)
+        .cloned()
+        .collect::<Vec<_>>();
+    let Some(first) = selected.first() else {
+        bail!("No video is available for this replay yet.")
+    };
+    let last = selected.last().unwrap();
+    ensure!(
+        first.start <= cut + 0.001 || (!strict && cut <= 0.),
+        "There isn't enough video for a replay of that length."
+    );
+    ensure!(
+        last.end + 0.001 >= event,
+        "There isn't enough video for a replay of that length."
+    );
+    ensure!(
+        selected
+            .windows(2)
+            .all(|pair| (pair[1].start - pair[0].end).abs() <= 0.25),
+        "Part of the replay is missing."
+    );
+    Ok(selected)
+}
+
+#[cfg(test)]
+fn validate_replay_coverage(
+    rows: &[Segment],
+    event: f64,
+    seconds: u32,
+    strict: bool,
+) -> Result<()> {
+    select_replay_rows(rows, event, seconds, strict).map(|_| ())
+}
+
+fn validate_replay_length(seconds: u32) -> Result<()> {
+    ensure!(
+        matches!(seconds, 15 | 30 | 60),
+        "Replay length must be 15, 30, or 60 seconds."
+    );
+    Ok(())
+}
+
+fn replay_request_seconds(value: &Value, cfg: &Config) -> Result<Option<u32>> {
+    ensure!(
+        cfg.replay,
+        "Full recording is active. Add a bookmark to clip this moment later."
+    );
+    let requested = match value {
+        Value::Null => None,
+        Value::Object(map) if map.is_empty() => None,
+        Value::Object(map) => map.get("seconds"),
+        _ => bail!("Invalid replay length."),
+    };
+    match requested {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let seconds = value
+                .as_u64()
+                .context("Replay length must be a whole number of seconds.")?;
+            let seconds = u32::try_from(seconds).context("Replay length is too large.")?;
+            validate_replay_length(seconds)?;
+            ensure!(seconds <= cfg.buffer_seconds, "Choose a shorter replay.");
+            Ok(Some(seconds))
+        }
+    }
+}
+
+fn validate_bookmark_config(cfg: &Config) -> Result<()> {
+    ensure!(
+        !cfg.replay,
+        "Bookmarks are available only for full recordings."
+    );
+    Ok(())
+}
+
+fn sanitize_bookmarks(values: impl IntoIterator<Item = f64>, duration: f64) -> Vec<f64> {
+    let mut clean = values
+        .into_iter()
+        .filter(|value| value.is_finite() && *value >= 0. && *value <= duration)
+        .collect::<Vec<_>>();
+    clean.sort_by(f64::total_cmp);
+    clean.dedup_by(|a, b| (*a - *b).abs() < BOOKMARK_DEBOUNCE);
+    clean.truncate(MAX_BOOKMARKS);
+    clean
+}
+
+fn add_bookmark(bookmarks: &mut Vec<f64>, at: f64) -> Result<bool> {
+    ensure!(at.is_finite() && at >= 0., "Invalid bookmark time.");
+    if let Some(previous) = bookmarks.last() {
+        ensure!(at > *previous, "Bookmark times must increase.");
+        if at - *previous < BOOKMARK_DEBOUNCE {
+            return Ok(false);
+        }
+    }
+    if bookmarks.len() >= MAX_BOOKMARKS {
+        return Ok(false);
+    }
+    bookmarks.push(at);
+    Ok(true)
+}
+
+fn write_bookmarks(dir: &Path, bookmarks: &[f64]) -> Result<()> {
+    let data = serde_json::to_vec(bookmarks)?;
+    let path = dir.join("bookmarks.json");
+    let temporary = Temp(dir.join(format!(".bookmarks-{}.tmp", uid())));
+    let mut file = fs::File::create(&temporary.0)?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(not(windows))]
+    fs::rename(&temporary.0, &path)?;
+    #[cfg(windows)]
+    {
+        // Windows rename does not replace an existing file. Keep the previous
+        // generation available if interruption happens between the two renames.
+        let backup = dir.join("bookmarks.backup.json");
+        if path.exists() {
+            if backup.exists() {
+                fs::remove_file(&backup)?;
+            }
+            fs::rename(&path, &backup)?;
+        }
+        if let Err(error) = fs::rename(&temporary.0, &path) {
+            if backup.exists() {
+                let _ = fs::rename(&backup, &path);
+            }
+            return Err(error.into());
+        }
+        let _ = fs::remove_file(backup);
+    }
+    Ok(())
+}
+
+fn read_config(dir: &Path) -> Option<Config> {
+    fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+}
+
+fn write_output_name(dir: &Path, out: &Path) -> Result<()> {
+    let name = out
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Capture output has no valid filename.")?;
+    ensure!(
+        Path::new(name).file_name().and_then(|part| part.to_str()) == Some(name),
+        "Invalid capture output filename."
+    );
+    fs::write(dir.join("output"), name)?;
+    Ok(())
+}
+
+fn read_output_name(dir: &Path) -> Option<String> {
+    let name = fs::read_to_string(dir.join("output")).ok()?;
+    let name = name.trim();
+    (Path::new(name).file_name().and_then(|part| part.to_str()) == Some(name))
+        .then(|| name.to_owned())
+}
+
+fn read_bookmark_file(path: &Path) -> Option<Vec<f64>> {
+    let value = fs::read(path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())?;
+    let values = value.as_array()?;
+    Some(sanitize_bookmarks(
+        values.iter().filter_map(Value::as_f64),
+        f64::INFINITY,
+    ))
+}
+
+fn read_bookmarks(dir: &Path) -> Vec<f64> {
+    read_bookmark_file(&dir.join("bookmarks.json"))
+        .or_else(|| read_bookmark_file(&dir.join("bookmarks.backup.json")))
+        .unwrap_or_default()
+}
+
+fn game_window(cfg: &Config) -> Result<usize> {
+    let (kind, id) = cfg
+        .source
+        .split_once(':')
+        .context("Choose a game window for game-only audio.")?;
+    ensure!(kind == "hwnd", "Game-only audio requires a window source.");
+    let handle = id.parse::<usize>().context("Choose a valid game window.")?;
+    ensure!(handle != 0, "Choose a valid game window.");
+    Ok(handle)
+}
+
+fn validate_game_only(cfg: &Config) -> Result<()> {
+    if cfg.game_only {
+        ensure!(cfg.system, "Game-only audio requires system audio.");
+        game_window(cfg)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_game_pid(cfg: &Config) -> Result<Option<u32>> {
+    validate_game_only(cfg)?;
+    if !cfg.game_only {
+        return Ok(None);
+    }
+    let hwnd = game_window(cfg)? as windows_sys::Win32::Foundation::HWND;
+    let mut pid = 0;
+    let thread = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid)
+    };
+    ensure!(
+        thread != 0 && pid != 0,
+        "The selected game window is no longer available."
+    );
+    Ok(Some(pid))
+}
+
+fn audio_labels(cfg: &Config) -> Vec<String> {
+    let mut labels = Vec::new();
+    if cfg.system {
+        labels.push(if cfg.game_only { "Game audio" } else { "System audio" }.into());
+    }
+    if cfg.mic {
+        labels.push("Microphone".into());
+    }
+    labels
+}
+
+fn audio_metadata(cmd: &mut Command, index: usize, label: &str) {
+    let tag = format!("-metadata:s:a:{index}");
+    cmd.arg(&tag)
+        .arg(format!("title={label}"))
+        .arg(&tag)
+        .arg(format!("handler_name={label}"));
+}
+
+#[derive(Clone, Debug)]
+struct Segment {
+    name: String,
+    start: f64,
+    end: f64,
+}
+fn retained_parts(dir: &Path) -> Vec<Segment> {
+    parts(dir)
+        .into_iter()
+        .filter(|row| dir.join(&row.name).is_file())
+        .collect()
+}
+
+fn parts(dir: &Path) -> Vec<Segment> {
+    let s = fs::read_to_string(dir.join("parts.csv")).unwrap_or_default();
+    s.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let name = fields.next()?.trim_matches('"');
+            let suffix = name.strip_prefix("part")?.strip_suffix(".mkv")?;
+            if suffix.len() != 8 || !suffix.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let start = fields.next()?.parse::<f64>().ok()?;
+            let end = fields.next()?.parse::<f64>().ok()?;
+            (start >= 0.0 && end.is_finite() && end > start).then(|| Segment {
+                name: name.into(),
+                start,
+                end,
+            })
+        })
+        .collect()
+}
+fn graph(c: &Config) -> Result<String> {
+    let (kind, id) = c
+        .source
+        .split_once(':')
+        .context("Choose a screen or window.")?;
+    let handle = id.parse::<usize>()?;
+    ensure!(handle != 0, "Choose a valid source.");
+    ensure!(
+        matches!(kind, "hwnd" | "hmonitor"),
+        "Select a game window or monitor."
+    );
+    let w = c.height * 16 / 9;
+    Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},hwdownload,format=bgra,fps={},format=yuv420p[v]",
+        u8::from(c.cursor),c.height,c.fps,c.fps))
+}
+fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder: &str) -> Command {
+    let mut c = command(&tools.ff);
+    c.current_dir(dir)
+        .args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
+    let mut graph = filter.to_string();
+    let both = cfg.system && cfg.mic;
+    if cfg.system || cfg.mic {
+        c.args([
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            if both { "4" } else { "2" },
+            "-i",
+            "pipe:0",
+        ]);
+        if both {
+            graph.push_str(";[0:a]asplit=2[sys][mic];[sys]pan=stereo|c0=c0|c1=c1[desk];[mic]pan=stereo|c0=c2|c1=c3[voice]")
+        }
+    }
+    c.arg("-filter_complex").arg(graph).args(["-map", "[v]"]);
+    // Matroska displays title, but MP4 needs handler_name after remuxing.
+    let mut add_audio = |index: usize, input: &str, label: &str| {
+        c.args(["-map", input]);
+        audio_metadata(&mut c, index, label);
+    };
+    if cfg.system {
+        add_audio(
+            0,
+            if both { "[desk]" } else { "0:a:0" },
+            if cfg.game_only { "Game audio" } else { "System audio" },
+        );
+    }
+    if cfg.mic {
+        add_audio(
+            usize::from(both),
+            if both { "[voice]" } else { "0:a:0" },
+            "Microphone",
+        );
+    }
+    if cfg.system || cfg.mic {
+        c.args(["-c:a", "aac", "-b:a", "160k", "-shortest"]);
+    }
+    c.args([
+        "-c:v",
+        encoder,
+        "-b:v",
+        &format!("{}M", cfg.mbps),
+        "-g",
+        &(cfg.fps * 2).to_string(),
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    if encoder == "libx264" {
+        c.args([
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-threads",
+            "4",
+        ]);
+    }
+    if cfg.replay {
+        // Keep the CSV append-only while encoding. A finite FFmpeg list can
+        // forget rows before prune_rows gets a chance to delete their files.
+        c.args(["-segment_list_size", "0"]);
+    }
+    c.args([
+        "-f",
+        "segment",
+        "-segment_format",
+        "matroska",
+        "-segment_time",
+        "2",
+        "-reset_timestamps",
+        "1",
+        "-segment_list",
+        "parts.csv",
+        "-segment_list_type",
+        "csv",
+        "part%08d.mkv",
+    ]);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    c
+}
+#[cfg(test)]
+fn assemble(
+    tools: &Tools,
+    dir: &Path,
+    rows: &[Segment],
+    out: &Path,
+    limit: Option<f64>,
+) -> Result<()> {
+    let config = read_config(dir);
+    assemble_with_config(tools, dir, rows, out, 0.0, limit, config.as_ref()).map(|_| ())
+}
+
+fn assemble_with_config(
+    tools: &Tools,
+    dir: &Path,
+    rows: &[Segment],
+    out: &Path,
+    offset: f64,
+    limit: Option<f64>,
+    config: Option<&Config>,
+) -> Result<f64> {
+    ensure!(
+        !rows.is_empty(),
+        "No complete frames yet. Record for at least two seconds."
+    );
+    let labels = match config {
+        Some(cfg) => audio_labels(cfg),
+        None => tools
+            .probe(&dir.join(&rows[0].name), &Cancel::default())
+            .ok()
+            .map(|info| {
+                info.audio
+                    .into_iter()
+                    .map(|track| track.label)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    };
+    let manifest_name = format!("snapshot-{}.txt", uid());
+    let manifest = Temp(dir.join(&manifest_name));
+    // The segment muxer resets timestamps. Keep that zero origin and use its
+    // CSV boundaries: Matroska durations include AAC padding at each join.
+    let list = rows
+        .iter()
+        .map(|p| {
+            format!(
+                "file '{}'\ninpoint 0\nduration {:.6}\n",
+                p.name,
+                p.end - p.start
+            )
+        })
+        .collect::<String>();
+    fs::write(&manifest.0, list)?;
+    let tmp = Temp(out.with_file_name(format!(".zipline-{}.mp4", uid())));
+    let mut cmd = tools.ffmpeg();
+    // Concat resolves segment names as URLs. A '#' in the parent directory
+    // would truncate an absolute manifest path when looking up the segments.
+    cmd.current_dir(dir);
+    if offset > 0.0 {
+        cmd.args(["-ss", &format!("{offset:.6}")]);
+    }
+    cmd.args(["-f", "concat", "-safe", "1", "-i", &manifest_name]);
+    if let Some(seconds) = limit {
+        cmd.args(["-t", &format!("{seconds:.4}")]);
+    }
+    cmd.args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-n",
+    ]);
+    for (index, label) in labels.iter().enumerate() {
+        audio_metadata(&mut cmd, index, label);
+    }
+    cmd.arg(&tmp.0);
+    run(cmd, 1800, &Cancel::default(), |_| {})?;
+    let info = tools.probe(&tmp.0, &Cancel::default())?;
+    ensure!(
+        info.duration > 0.0 && info.video == "h264",
+        "No playable frames in capture."
+    );
+    if fs::hard_link(&tmp.0, out).is_err() {
+        copy_unique(&tmp.0, out)?;
+    }
+    Ok(info.duration)
+}
+struct ForgetOnError(Option<PathBuf>);
+impl Drop for ForgetOnError {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+// Display metadata only. Never use a parsed title as an upload receipt, a
+// local/cloud link or permission to delete or automatically upload a file.
+pub(crate) fn game_from_name(name: &str) -> Option<&str> {
+    let mut stem = name.strip_suffix(".mp4")?;
+    // Work from the right so punctuation and " - " in a title are preserved.
+    // Edits can themselves be cut from an exported highlight.
+    loop {
+        let (base, id) = stem.rsplit_once(' ')?;
+        if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        match id.len() {
+            5 => {
+                let (prefix, time) = base.rsplit_once(' ')?;
+                let (prefix, day) = prefix.rsplit_once(' ')?;
+                let stamp = format!("{day} {time}");
+                let fmt = "%Y-%m-%d %H-%M-%S";
+                let date = chrono::NaiveDateTime::parse_from_str(&stamp, fmt).ok()?;
+                if stamp.len() != 19 || date.format(fmt).to_string() != stamp {
+                    return None;
+                }
+                let game = prefix.strip_suffix(" replay").unwrap_or(prefix);
+                return (game == safe_name(game) && !game.eq_ignore_ascii_case("Capture"))
+                    .then_some(game);
+            }
+            32 => {
+                let (source, number) = base.rsplit_once(" - Highlight ")?;
+                let n = number.parse::<usize>().ok()?;
+                if !(1..=200).contains(&n) || format!("{n:02}") != number {
+                    return None;
+                }
+                stem = source;
+            }
+            6 => {
+                let (source, preset) = base.rsplit_once(" - ")?;
+                if !matches!(preset, "original" | "high" | "balanced" | "compact" | "discord" | "custom") {
+                    return None;
+                }
+                stem = source;
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub struct Capture {
+    auto_token: Option<String>,
+    child: Child,
+    dir: PathBuf,
+    config: Config,
+    started: u64,
+    clock: Instant,
+    encoder: String,
+    stop_audio: Cancel,
+    problem: Arc<Mutex<String>>,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    last_pruned: f64,
+    bookmarks: Vec<f64>,
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop_audio.store(true, Ordering::Release);
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+impl Capture {
+    #[cfg(test)]
+    fn start(tools: &Tools, cache: &Path, cfg: Config, filter: Option<&str>) -> Result<Self> {
+        Self::start_with_settings(tools, cache, cfg, filter, &Value::Null)
+    }
+
+    fn start_with_settings(
+        tools: &Tools,
+        cache: &Path,
+        cfg: Config,
+        filter: Option<&str>,
+        settings: &Value,
+    ) -> Result<Self> {
+        Self::start_checked(tools, cache, cfg, filter, settings, || Ok(()))
+    }
+
+    fn start_checked(
+        tools: &Tools,
+        cache: &Path,
+        mut cfg: Config,
+        filter: Option<&str>,
+        settings: &Value,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        let game_pid = resolve_game_pid(&cfg)?;
+        #[cfg(not(windows))]
+        validate_game_only(&cfg)?;
+        ensure!(
+            (1..=MAX_BUFFER_SECONDS).contains(&cfg.seconds),
+            "Replay length must be between 1 and 300 seconds."
+        );
+        cfg.buffer_seconds = buffer_budget(cfg.seconds, settings);
+        cfg.mbps = cfg.mbps.clamp(1, 100);
+        ensure!(
+            matches!(cfg.fps, 24 | 30 | 60 | 90 | 120)
+                && matches!(cfg.height, 360 | 480 | 720 | 1080 | 1440 | 2160),
+            "Unsupported capture settings."
+        );
+        let codec = tools.encoder(&cfg.encoder)?;
+        let source = match filter {
+            Some(s) => s.into(),
+            None => graph(&cfg)?,
+        };
+        let dir = cache.join(format!("capture-{}", uid()));
+        fs::create_dir(&dir)?;
+        let mut cleanup = ForgetOnError(Some(dir.clone()));
+        fs::write(
+            dir.join("mode"),
+            if cfg.replay { "replay" } else { "record" },
+        )?;
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg)?)?;
+        if !cfg.replay {
+            write_bookmarks(&dir, &[])?;
+        }
+        check()?;
+        let mut child = encode_command(tools, &dir, &cfg, &source, &codec)
+            .spawn()
+            .context("Cannot start the capture encoder.")?;
+        #[cfg(windows)]
+        let _job = crate::windows::guard_process(&mut child)?;
+        let problem = Arc::new(Mutex::new(String::new()));
+        let errors = problem.clone();
+        let mut stderr = child.stderr.take().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut s = errors.lock();
+                if s.len() < 2000 {
+                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            }
+        });
+        let mut rec = Self {
+            auto_token: None,
+            child,
+            dir,
+            config: cfg,
+            started: now(),
+            clock: Instant::now(),
+            encoder: codec,
+            #[cfg(windows)]
+            _job,
+            stop_audio: Cancel::default(),
+            problem,
+            last_pruned: -1.,
+            bookmarks: Vec::new(),
+        };
+        check()?;
+        if rec.config.system || rec.config.mic {
+            #[cfg(windows)]
+            crate::audio::feed(
+                rec.child.stdin.take().unwrap(),
+                rec.config.system,
+                rec.config.mic,
+                rec.stop_audio.clone(),
+                rec.problem.clone(),
+                game_pid,
+                rec.config.mic_device.clone(),
+                rec.config.output_device.clone(),
+            )?;
+            #[cfg(not(windows))]
+            bail!("WASAPI requires Windows.");
+        }
+        // Opening the muxer verifies a real frame reached the encoder. This also catches
+        // invalid QSV/NVENC/AMF settings before presenting an active recording timer.
+        let start = Instant::now();
+        loop {
+            check()?;
+            if rec.child.try_wait()?.is_some() {
+                bail!("Capture could not start. {}", rec.error())
+            }
+            if rec.dir.join("part00000000.mkv").exists() {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                bail!(
+                    "No frames received. Make sure the window is visible. {}",
+                    rec.error()
+                )
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        check()?;
+        rec.started = now();
+        rec.clock = Instant::now();
+        cleanup.0 = None;
+        Ok(rec)
+    }
+    fn error(&self) -> String {
+        let problem = self.problem.lock();
+        if problem.is_empty() {
+            "Check the selected window and encoder, or try a visible monitor.".into()
+        } else {
+            problem.trim().chars().take(450).collect()
+        }
+    }
+    pub fn status(&self) -> Value {
+        json!({"automatic":self.auto_token.is_some(),"started":self.started,"config":self.config,"encoder":self.encoder,"name":self.config.source_name,"replay":self.config.replay,"bufferSeconds":self.config.buffer_seconds,"bookmarks":self.bookmarks})
+    }
+    fn output(&self, folder: &Path, replay: bool) -> PathBuf {
+        let game = if self.config.game.trim().is_empty() {
+            "Capture"
+        } else {
+            &self.config.game
+        };
+        folder.join(format!(
+            "{} {}{} {}.mp4",
+            safe_name(game),
+            if replay { "replay " } else { "" },
+            chrono::Local::now().format("%Y-%m-%d %H-%M-%S"),
+            &uid()[..5]
+        ))
+    }
+    fn prune(&mut self) {
+        if !self.config.replay {
+            return;
+        }
+        let rows = parts(&self.dir);
+        let Some(last) = rows.last() else { return };
+        let cut = retention_cut(last.end, self.config.buffer_seconds);
+        prune_rows(&self.dir, &rows, cut, &mut self.last_pruned);
+    }
+}
+
+fn retention_cut(last_end: f64, buffer_seconds: u32) -> f64 {
+    // Keep extra segments while the open segment finishes after a keypress.
+    last_end - buffer_seconds as f64 - 6.0
+}
+
+fn prune_rows(dir: &Path, rows: &[Segment], cut: f64, last_pruned: &mut f64) {
+    for row in rows {
+        // Retain the segment crossing the cutoff: its keyframe is needed to
+        // start a replay at the requested time. Segment granularity is bounded
+        // by the encoder's two-second keyframe interval.
+        if row.end <= cut
+            && row.end > *last_pruned
+            && fs::remove_file(dir.join(&row.name)).is_ok()
+        {
+            *last_pruned = row.end
+        }
+    }
+}
+
+impl Capture {
+    fn bookmark(&mut self) -> Result<Value> {
+        validate_bookmark_config(&self.config)?;
+        let at = self.clock.elapsed().as_secs_f64();
+        let mut next = self.bookmarks.clone();
+        let added = add_bookmark(&mut next, at)?;
+        if added {
+            write_bookmarks(&self.dir, &next)?;
+            self.bookmarks = next;
+        }
+        Ok(json!({"added":added,"at":at,"bookmarks":self.bookmarks}))
+    }
+
+    #[cfg(test)]
+    fn replay(&mut self, tools: &Tools, folder: &Path) -> Result<PathBuf> {
+        self.replay_seconds(tools, folder, None)
+    }
+
+    fn replay_seconds(
+        &mut self,
+        tools: &Tools,
+        folder: &Path,
+        requested: Option<u32>,
+    ) -> Result<PathBuf> {
+        self.replay_inner(tools, folder, requested, requested.is_some())
+    }
+
+    fn replay_inner(
+        &mut self,
+        tools: &Tools,
+        folder: &Path,
+        requested: Option<u32>,
+        strict: bool,
+    ) -> Result<PathBuf> {
+        let seconds = requested.unwrap_or(self.config.seconds);
+        ensure!(
+            seconds <= self.config.buffer_seconds,
+            "Choose a shorter replay."
+        );
+        // Wait for the open keyframe segment so the event at the hotkey isn't lost.
+        let first = retained_parts(&self.dir);
+        let last_end = first.last().map(|s| s.end).unwrap_or_default();
+        let start = Instant::now();
+        let rows = loop {
+            let rows = retained_parts(&self.dir);
+            if rows.last().is_some_and(|s| s.end > last_end) {
+                break rows;
+            }
+            if start.elapsed() > Duration::from_secs(8) || self.child.try_wait()?.is_some() {
+                bail!("No fresh video frames. Restore the window and try again.")
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let end = rows.last().unwrap().end;
+        let event = (end - start.elapsed().as_secs_f64()).clamp(last_end.max(0.1), end.max(0.1));
+        let selected = select_replay_rows(&rows, event, seconds, strict)?;
+        let first = selected.first().context("No video is available for this replay yet.")?;
+        let out = self.output(folder, true);
+        let available = ((event + 0.20).min(end) - first.start).max(0.1);
+        let length = available.min(seconds as f64);
+        let offset = (available - length).max(0.0);
+        assemble_with_config(
+            tools,
+            &self.dir,
+            &selected,
+            &out,
+            offset,
+            Some(length),
+            Some(&self.config),
+        )?;
+        Ok(out)
+    }
+    #[cfg(test)]
+    fn close(self, tools: &Tools, folder: &Path, save: bool) -> Result<Option<PathBuf>> {
+        let dir = self.dir.clone();
+        let finished = self.close_with_bookmarks(tools, folder, save)?;
+        if finished.is_some() {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(finished.map(|(file, _)| file))
+    }
+
+    fn close_with_bookmarks(
+        mut self,
+        tools: &Tools,
+        folder: &Path,
+        save: bool,
+    ) -> Result<Option<(PathBuf, Vec<f64>)>> {
+        self.stop_audio.store(true, Ordering::Release);
+        if let Some(mut stdin) = self.child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+        }
+        let start = Instant::now();
+        while self.child.try_wait()?.is_none() {
+            if start.elapsed() > Duration::from_secs(8) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        if !save {
+            fs::remove_dir_all(&self.dir)?;
+            return Ok(None);
+        }
+        let rows = parts(&self.dir);
+        let out = self.output(folder, false);
+        write_output_name(&self.dir, &out)?;
+        let duration = assemble_with_config(
+            tools,
+            &self.dir,
+            &rows,
+            &out,
+            0.0,
+            None,
+            Some(&self.config),
+        )
+        .with_context(|| format!("Recovery files are in {}", self.dir.display()))?;
+        let bookmarks = sanitize_bookmarks(self.bookmarks.iter().copied(), duration);
+        Ok(Some((out, bookmarks)))
+    }
+}
+
+fn validate_auto_config(cfg: &Config, expected: &Value) -> Result<()> {
+    let policy = crate::core::auto_policy(expected)?;
+    let game = policy.mode == "game";
+    let source = if game { "hwnd:" } else { "hmonitor:" };
+    ensure!(
+        policy.enabled
+            && cfg.replay
+            && cfg.source.starts_with(source)
+            && cfg.system == policy.sound
+            && cfg.mic == policy.mic
+            && cfg.game_only == (game && policy.sound),
+        "Automatic replay settings changed."
+    );
+    Ok(())
+}
+
+impl Core {
+    pub(crate) fn start_auto_replay(
+        &self,
+        cfg: Config,
+        expected: &Value,
+        validate: impl Fn() -> bool,
+    ) -> Result<String> {
+        let mut lock = self.capture.lock();
+        ensure!(lock.is_none(), "Stop the current capture first.");
+        validate_auto_config(&cfg, expected)?;
+        let expected_mic = cfg.mic.then(|| cfg.mic_device.clone());
+        let expected_output = (cfg.system && !cfg.game_only).then(|| cfg.output_device.clone());
+        let check = || -> Result<()> {
+            ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
+            ensure!(validate(), "The game or capture source changed.");
+            ensure!(
+                self.data.lock().settings["autoReplay"] == *expected,
+                "Automatic replay settings changed."
+            );
+            if let Some(expected) = &expected_mic {
+                ensure!(
+                    self.data.lock().settings["capture"]["micDevice"]
+                        .as_str()
+                        .unwrap_or_default()
+                        == expected.as_str(),
+                    "Automatic replay settings changed."
+                );
+            }
+            if let Some(expected) = &expected_output {
+                ensure!(
+                    self.data.lock().settings["capture"]["outputDevice"]
+                        .as_str()
+                        .unwrap_or_default()
+                        == expected.as_str(),
+                    "Automatic replay settings changed."
+                );
+            }
+            Ok(())
+        };
+        let settings = self.data.lock().settings.clone();
+        ensure!(settings["autoReplay"] == *expected, "Automatic replay settings changed.");
+        check()?;
+        let mut rec = Capture::start_checked(
+            &self.tools, &self.cache, cfg, None, &settings, check,
+        )?;
+        let token = uid();
+        rec.auto_token = Some(token.clone());
+        let info = rec.status();
+        *lock = Some(rec);
+        drop(lock);
+        (self.event)("capture", info.clone());
+        self.notify("Automatic replay started", info["name"].as_str().unwrap_or_default());
+        Ok(token)
+    }
+
+    pub(crate) fn auto_replay_token(&self) -> Option<String> {
+        self.capture.lock().as_ref()?.auto_token.clone()
+    }
+
+    pub(crate) fn stop_auto_replay(&self, token: &str) -> Result<bool> {
+        let mut lock = self.capture.lock();
+        if lock.as_ref().and_then(|rec| rec.auto_token.as_deref()) != Some(token) {
+            return Ok(false);
+        }
+        let rec = lock.take().unwrap();
+        let game = rec.config.game.clone();
+        let result = rec.close_with_bookmarks(&self.tools, &self.clips, false);
+        drop(lock);
+        (self.event)("capture", Value::Null);
+        self.notify("Replay stopped", &game);
+        result?;
+        Ok(true)
+    }
+
+    pub fn capture_action(&self, action: &str, v: &Value) -> Result<Value> {
+        if action == "sources" {
+            #[cfg(windows)]
+            return Ok(crate::windows::sources());
+            #[cfg(not(windows))]
+            return Ok(json!([]));
+        }
+        let mut lock = if action == "replay" {
+            self.capture
+                .try_lock()
+                .context("A replay is already being saved.")?
+        } else {
+            self.capture.lock()
+        };
+        match action {
+            "captureState" => return Ok(lock.as_ref().map(Capture::status).unwrap_or_default()),
+            "record" => {
+                ensure!(lock.is_none(), "Stop the current capture first.");
+                let cfg: Config = serde_json::from_value(v.clone())?;
+                let settings = self.data.lock().settings.clone();
+                #[cfg(windows)]
+                let cfg = crate::windows::name_selected_game(cfg, &settings);
+                #[cfg(windows)]
+                ensure!(
+                    crate::windows::sources()
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a["id"] == cfg.source && a["name"] == cfg.source_name),
+                    "This source changed. Refresh and select it again."
+                );
+                ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
+                let automatic = cfg.encoder == "auto" && self.tools.encoders().len() > 1;
+                let c = match Capture::start_with_settings(
+                    &self.tools,
+                    &self.cache,
+                    cfg.clone(),
+                    None,
+                    &settings,
+                ) {
+                    Err(_) if automatic => {
+                        self.note("Recording didn't start. Trying again with different settings.");
+                        Capture::start_with_settings(
+                            &self.tools,
+                            &self.cache,
+                            Config {
+                                encoder: "libx264".into(),
+                                ..cfg
+                            },
+                            None,
+                            &settings,
+                        )?
+                    }
+                    other => other?,
+                };
+                let info = c.status();
+                *lock = Some(c);
+                drop(lock);
+                (self.event)("capture", info.clone());
+                self.notify(
+                    if info["replay"] == true {
+                        "Replay started"
+                    } else {
+                        "Recording started"
+                    },
+                    info["name"].as_str().unwrap_or_default(),
+                );
+                return Ok(info);
+            }
+            "replay" => {
+                let rec = lock.as_mut().context("Start instant replay first.")?;
+                let seconds = replay_request_seconds(v, &rec.config)?;
+                let upload_to = {
+                    let state = self.data.lock();
+                    (state.settings["autoUpload"] == true).then(|| state.last_scope.clone())
+                };
+                let file = rec.replay_seconds(&self.tools, &self.clips, seconds)?;
+                let game = rec.config.game.clone();
+                drop(lock);
+                self.finish_replay(&file, &game, upload_to)?;
+                return Ok(json!(file));
+            }
+            "bookmark" | "addBookmark" => {
+                let result = lock
+                    .as_mut()
+                    .context("Start a full recording first.")?
+                    .bookmark()?;
+                let status = lock.as_ref().map(Capture::status).unwrap_or_default();
+                drop(lock);
+                (self.event)("capture", status);
+                return Ok(result);
+            }
+            "stopCapture" => {
+                let rec = lock.take().context("No active capture.")?;
+                let save = !rec.config.replay;
+                let game = rec.config.game.clone();
+                let dir = rec.dir.clone();
+                let result = rec.close_with_bookmarks(&self.tools, &self.clips, save);
+                drop(lock);
+                (self.event)("capture", Value::Null);
+                if let Some((file, bookmarks)) = result? {
+                    self.ingest_recording(file.clone(), &game, bookmarks)?;
+                    fs::remove_dir_all(dir)?;
+                    self.notify(
+                        "Recording saved",
+                        &file.file_name().unwrap_or_default().to_string_lossy(),
+                    );
+                } else {
+                    self.notify("Replay stopped", &game);
+                }
+            }
+            _ => bail!("Unknown capture command."),
+        }
+        Ok(Value::Null)
+    }
+
+    fn finish_replay(&self, file: &Path, game: &str, upload_to: Option<String>) -> Result<()> {
+        let added = self.ingest(vec![file.to_owned()], false, game)?;
+        ensure!(!added.is_empty(), "Couldn't add the replay to your Library.");
+        // Confirm the local save once, independently of uploads and desktop notifications.
+        (self.event)("replaySaved", Value::Null);
+        if let Some(destination) = upload_to {
+            // Login can change during assembly. Never send that replay to
+            // a different account just because it finished saving later.
+            let _config = self.config_lock.lock();
+            if self.data.lock().last_scope != destination {
+                self.note("Your account changed. The replay was saved only on this PC.");
+            } else if let Err(error) = self.queue_saved_clip(file, "replay") {
+                self.note(&format!("Replay saved on this PC. Couldn't start the upload. {error}"));
+            }
+        }
+        self.notify(
+            "Replay saved",
+            &file.file_name().unwrap_or_default().to_string_lossy(),
+        );
+        Ok(())
+    }
+
+    // Only folders created by this app and left by a previous process are passed here.
+    pub fn recover_capture(&self, dir: &Path) -> Result<()> {
+        let Some(suffix) = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|n| n.strip_prefix("capture-"))
+        else {
+            return Ok(());
+        };
+        if suffix.len() != 32
+            || !suffix.bytes().all(|c| c.is_ascii_hexdigit())
+            || dir.parent() != Some(&self.cache)
+            || !dir.symlink_metadata()?.is_dir()
+        {
+            return Ok(());
+        }
+        let mode = fs::read_to_string(dir.join("mode")).unwrap_or_default();
+        if mode == "replay" {
+            fs::remove_dir_all(dir)?;
+            return Ok(());
+        }
+        if mode != "record" {
+            return Ok(());
+        }
+        let rows = parts(dir);
+        let out = read_output_name(dir)
+            .map(|name| self.clips.join(name))
+            .unwrap_or_else(|| self.clips.join(format!("Recovered {}.mp4", &suffix[..12])));
+        if rows.is_empty() && !out.exists() {
+            return Ok(());
+        }
+        let config = read_config(dir);
+        let game = config
+            .as_ref()
+            .map(|cfg| cfg.game.clone())
+            .unwrap_or_default();
+        let duration = if out.exists() {
+            self.tools.probe(&out, &Cancel::default())?.duration
+        } else {
+            assemble_with_config(&self.tools, dir, &rows, &out, 0.0, None, config.as_ref())?
+        };
+        let bookmarks = sanitize_bookmarks(read_bookmarks(dir), duration);
+        self.ingest_recording(out, &game, bookmarks)?;
+        fs::remove_dir_all(dir)?;
+        self.notify(
+            "Recording recovered",
+            "The parts we could recover are in your Library.",
+        );
+        Ok(())
+    }
+    pub fn capture_tick(&self) {
+        let Some(mut c) = self.capture.try_lock() else {
+            return;
+        };
+        let Some(rec) = c.as_mut() else { return };
+        if rec.child.try_wait().ok().flatten().is_some() {
+            let rec = c.take().unwrap();
+            let problem = rec.error();
+            let game = rec.config.game.clone();
+            let save = !rec.config.replay;
+            let dir = rec.dir.clone();
+            let result = rec.close_with_bookmarks(&self.tools, &self.clips, save);
+            drop(c);
+            let mut message = problem.clone();
+            let finished = (|| -> Result<()> {
+                if let Some((out, bookmarks)) = result? {
+                    self.ingest_recording(out, &game, bookmarks)?;
+                    fs::remove_dir_all(&dir)?;
+                    message = "Recording saved.".into();
+                }
+                Ok(())
+            })();
+            if let Err(error) = finished {
+                message = format!("{error:#}");
+            }
+            (self.event)("capture", Value::Null);
+            self.note(&format!("Capture ended. {message}"));
+            self.notify("Capture ended", &message);
+        } else {
+            rec.prune()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(name: &str, start: f64, end: f64) -> Segment {
+        Segment {
+            name: name.into(),
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn game_names_match_capture_recording_and_export_patterns_only() {
+        let stamp = "2026-12-26 20-10-00 abcde";
+        for game in ["Elite Dangerous", "Neon - Night #2", "Pokémon™", "A replay Story"] {
+            for kind in ["", " replay"] {
+                let stem = format!("{game}{kind} {stamp}");
+                for tail in [
+                    String::new(),
+                    format!(" - Highlight 01 {}", uid()),
+                    " - compact 42beef".to_string(),
+                    format!(" - Highlight 127 {} - original abcdef", uid()),
+                ] {
+                    assert_eq!(game_from_name(&format!("{stem}{tail}.mp4")), Some(game));
+                }
+            }
+        }
+        for invalid in [
+            format!("Capture replay {stamp}.mp4"),
+            format!("Capture {stamp}.mp4"),
+            format!(r"C:\personal\Game replay {stamp}.mp4"),
+            format!("Home movie {stamp} - Highlight 00 {}.mp4", uid()),
+            format!("Home movie {stamp} - unknown 123456.mp4"),
+            format!("Game replay {stamp}.txt"),
+            "My Holiday.mp4".into(),
+            "Home - Highlight 01 abcdef.mp4".into(),
+            "Test 2026-02-29 12-00-00 12345.mp4".into(),
+            "Game replay 2026-12-26 12-00-00 1234z.mp4".into(),
+            "Game replay 2026-12-26 12-00-00.mp4".into(),
+        ] {
+            assert_eq!(game_from_name(&invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn replay_saved_once_per_local_success_even_offline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let app = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            Tools::from_dir(Path::new("")),
+            Arc::new(move |topic, _| observed.lock().push(topic.to_owned())),
+        )?;
+        app.update_settings(&json!({"notify":false}))?;
+        let first = app.clips.join("Game replay 2026-12-26 20-10-00 abcde.mp4");
+        assert!(app.finish_replay(&first, "Game", None).is_err());
+        assert!(app.capture_action("replay", &Value::Null).is_err());
+        assert!(app.capture_action("bookmark", &Value::Null).is_err());
+        let recording = app.clips.join("Recording.mp4");
+        fs::write(&recording, b"recording")?;
+        app.ingest_recording(recording, "Game", vec![1.0])?;
+        let count = || events.lock().iter().filter(|t| *t == "replaySaved").count();
+        assert_eq!(count(), 0);
+
+        fs::write(&first, b"replay")?;
+        app.finish_replay(&first, "Game", Some(String::new()))?;
+        assert_eq!(app.data.lock().jobs[0].stage, "Waiting for account");
+        assert_eq!(count(), 1);
+        assert!(!events.lock().iter().any(|topic| topic == "notify"));
+
+        // The listener controls sound. Muting it must not suppress the save event.
+        app.update_settings(&json!({"notify":true,"replaySound":false,"autoUpload":false}))?;
+        let second = app.clips.join("Game replay 2026-12-26 20-11-00 abcde.mp4");
+        fs::write(&second, b"second replay")?;
+        app.finish_replay(&second, "Game", None)?;
+        assert_eq!(count(), 2);
+        assert_eq!(events.lock().iter().filter(|t| *t == "notify").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_replay_rejects_broader_sources_and_audio() -> Result<()> {
+        let mut policy = json!({"enabled":true,"mode":"game","games":[],"sound":true,"mic":false});
+        let mut cfg = Config {
+            source: "hwnd:1".into(),
+            replay: true,
+            game_only: true,
+            ..Config::default()
+        };
+        validate_auto_config(&cfg, &policy)?;
+        cfg.mic = true;
+        assert!(validate_auto_config(&cfg, &policy).is_err());
+        cfg.mic = false;
+        cfg.game_only = false;
+        assert!(validate_auto_config(&cfg, &policy).is_err());
+        cfg.system = false;
+        policy["sound"] = json!(false);
+        validate_auto_config(&cfg, &policy)?;
+        cfg.source = "hmonitor:2".into();
+        assert!(validate_auto_config(&cfg, &policy).is_err());
+        policy["mode"] = json!("desktop");
+        validate_auto_config(&cfg, &policy)?;
+        policy["enabled"] = json!(false);
+        assert!(validate_auto_config(&cfg, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn config_defaults_and_null_seconds() -> Result<()> {
+        let defaults: Config = serde_json::from_value(json!({}))?;
+        assert_eq!(defaults.seconds, 30);
+        assert_eq!(defaults.buffer_seconds, 0);
+        assert!(!defaults.game_only);
+        assert_eq!(defaults.mic_device, "");
+        assert_eq!(defaults.output_device, "");
+        let nulls: Config = serde_json::from_value(json!({
+            "seconds": null,
+            "bufferSeconds": 120
+        }))?;
+        assert_eq!(nulls.seconds, 30);
+        assert_eq!(nulls.buffer_seconds, 0);
+        assert!(!nulls.game_only);
+        let game: Config = serde_json::from_value(json!({"gameOnly": true}))?;
+        assert!(game.game_only);
+        assert_eq!(serde_json::to_value(game)?["gameOnly"], true);
+        assert!(serde_json::to_value(Config::default())?.get("bufferSeconds").is_none());
+        let devices = Config {
+            mic_device: "Microphone \"A\" & B".into(),
+            output_device: "Speakers & Headphones".into(),
+            ..Config::default()
+        };
+        let value = serde_json::to_value(&devices)?;
+        assert_eq!(value["micDevice"], devices.mic_device);
+        assert_eq!(value["outputDevice"], devices.output_device);
+        let roundtrip: Config = serde_json::from_value(value)?;
+        assert_eq!(roundtrip.mic_device, devices.mic_device);
+        assert_eq!(roundtrip.output_device, devices.output_device);
+        Ok(())
+    }
+
+    #[test]
+    fn full_recordings_reject_default_and_timed_replays() {
+        let cfg = Config {
+            buffer_seconds: 60,
+            ..Config::default()
+        };
+        for request in [
+            Value::Null,
+            json!({}),
+            json!({"seconds": null}),
+            json!({"seconds": 15}),
+            json!({"seconds": 30}),
+            json!({"seconds": 60, "replay": true}),
+        ] {
+            let error = replay_request_seconds(&request, &cfg).unwrap_err();
+            assert!(error.to_string().contains("bookmark"));
+        }
+    }
+
+    #[test]
+    fn replay_lengths_and_retained_coverage_are_validated() -> Result<()> {
+        let mut cfg = Config {
+            replay: true,
+            buffer_seconds: 60,
+            ..Config::default()
+        };
+        for seconds in [15, 30, 60] {
+            assert_eq!(
+                replay_request_seconds(&json!({"seconds": seconds}), &cfg)?,
+                Some(seconds)
+            );
+        }
+        assert_eq!(replay_request_seconds(&Value::Null, &cfg)?, None);
+        assert_eq!(replay_request_seconds(&json!({}), &cfg)?, None);
+        assert_eq!(replay_request_seconds(&json!({"seconds": null}), &cfg)?, None);
+        for value in [json!({"seconds": 10}), json!({"seconds": 90}), json!(15)] {
+            assert!(replay_request_seconds(&value, &cfg).is_err());
+        }
+        cfg.buffer_seconds = 30;
+        assert!(replay_request_seconds(&json!({"seconds": 60}), &cfg).is_err());
+        let rows = vec![segment("part00000001.mkv", 20., 22.), segment("part00000002.mkv", 22., 24.)];
+        assert!(validate_replay_coverage(&rows, 40., 30, false).is_err());
+        assert!(validate_replay_coverage(&rows, 24., 60, true).is_err());
+        assert!(validate_replay_coverage(&rows, 30., 15, true).is_err());
+        validate_replay_coverage(&rows, 24., 4, false)?;
+        validate_replay_coverage(&rows, 24., 4, true)?;
+        assert!(validate_replay_coverage(&[], 24., 15, true).is_err());
+        let early = [
+            segment("part00000000.mkv", 0., 2.),
+            segment("part00000001.mkv", 2., 4.),
+        ];
+        validate_replay_coverage(&early, 3., 30, false)?;
+        assert!(validate_replay_coverage(&early, 3., 30, true).is_err());
+        let gapped = vec![
+            segment("part00000001.mkv", 20., 22.),
+            segment("part00000003.mkv", 26., 28.),
+        ];
+        assert!(validate_replay_coverage(&gapped, 28., 8, true).is_err());
+        validate_replay_coverage(&gapped, 28., 2, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_buffer_uses_enabled_hotkeys_and_prunes_to_budget() -> Result<()> {
+        assert_eq!(buffer_budget(10, &json!({})), 10);
+        assert_eq!(
+            buffer_budget(
+                10,
+                &json!({"replay15Key": "F1", "replay30Key": "", "replay60Key": "F3"})
+            ),
+            60
+        );
+        let capped = buffer_budget(u32::MAX, &json!({"replay60Key": "F3"}));
+        assert_eq!(capped, 300);
+        assert_eq!(retention_cut(400., capped), 94.);
+        let dir = tempfile::tempdir()?;
+        let rows = vec![
+            segment("part00000000.mkv", 0., 2.),
+            segment("part00000001.mkv", 2., 4.),
+            segment("part00000002.mkv", 4., 6.),
+        ];
+        let mut csv = String::new();
+        for row in &rows {
+            fs::write(dir.path().join(&row.name), b"")?;
+            csv.push_str(&format!("{},{},{}\n", row.name, row.start, row.end));
+        }
+        fs::write(dir.path().join("parts.csv"), csv)?;
+        let mut last = -1.;
+        prune_rows(dir.path(), &rows, 3., &mut last);
+        assert!(!dir.path().join(&rows[0].name).exists());
+        assert!(dir.path().join(&rows[1].name).exists());
+        assert!(dir.path().join(&rows[2].name).exists());
+        assert_eq!(last, 2.);
+        assert_eq!(retained_parts(dir.path()).len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn game_only_rejects_monitor_and_missing_system_audio() {
+        let monitor = Config {
+            source: "hmonitor:1".into(),
+            game_only: true,
+            ..Config::default()
+        };
+        assert!(validate_game_only(&monitor).is_err());
+        let silent = Config {
+            source: "hwnd:1".into(),
+            game_only: true,
+            system: false,
+            ..Config::default()
+        };
+        assert!(validate_game_only(&silent).is_err());
+        assert!(validate_game_only(&Config {
+            source: "hwnd:1".into(),
+            game_only: true,
+            ..Config::default()
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn bookmark_rules_and_persistence() -> Result<()> {
+        assert!(validate_bookmark_config(&Config::default()).is_ok());
+        assert!(validate_bookmark_config(&Config {
+            replay: true,
+            ..Config::default()
+        })
+        .is_err());
+        let mut bookmarks = Vec::new();
+        assert!(add_bookmark(&mut bookmarks, 1.)?);
+        assert!(!add_bookmark(&mut bookmarks, 1.25)?);
+        assert!(add_bookmark(&mut bookmarks, 1.5)?);
+        assert!(add_bookmark(&mut bookmarks, 1.).is_err());
+        assert!(add_bookmark(&mut bookmarks, f64::NAN).is_err());
+        assert!(add_bookmark(&mut bookmarks, -1.).is_err());
+        bookmarks = (0..MAX_BOOKMARKS).map(|n| n as f64).collect();
+        assert!(!add_bookmark(&mut bookmarks, 1000.)?);
+        let dir = tempfile::tempdir()?;
+        write_bookmarks(dir.path(), &[1., 1.5])?;
+        write_bookmarks(dir.path(), &[1., 1.5, 3.])?;
+        assert_eq!(read_bookmarks(dir.path()), vec![1., 1.5, 3.]);
+        fs::write(dir.path().join("output"), "../outside.mp4")?;
+        assert!(read_output_name(dir.path()).is_none());
+        assert_eq!(
+            sanitize_bookmarks([3., 1., 1.25, -1., f64::NAN, 11.], 10.),
+            vec![1., 3.]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_labels_cover_game_system_and_microphone() -> Result<()> {
+        assert_eq!(
+            audio_labels(&Config {
+                game_only: true,
+                mic: true,
+                ..Config::default()
+            }),
+            vec!["Game audio", "Microphone"]
+        );
+        assert_eq!(
+            audio_labels(&Config {
+                mic: true,
+                ..Config::default()
+            }),
+            vec!["System audio", "Microphone"]
+        );
+        let mut cmd = Command::new("metadata-test");
+        audio_metadata(&mut cmd, 0, "Game audio");
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "-metadata:s:a:0",
+                "title=Game audio",
+                "-metadata:s:a:0",
+                "handler_name=Game audio"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn segment_times_must_be_finite_and_increasing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("parts.csv"),
+            concat!(
+                "part00000000.mkv,-1,0\n",
+                "part00000001.mkv,0,inf\n",
+                "part00000002.mkv,2,2\n",
+                "part00000003.mkv,4,3\n",
+                "part00000004.mkv,8.021,10.021\n",
+                "part00000005.mkv,10.021,",
+            ),
+        )?;
+        let rows = parts(dir.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "part00000004.mkv");
+        Ok(())
+    }
+
+    #[test]
+    fn capture_segment_and_replay() -> Result<()> {
+        let dir = tempfile::Builder::new().prefix("clips #1 ").tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let c = Config {
+            height: 360,
+            fps: 30,
+            mbps: 2,
+            system: false,
+            mic: false,
+            ..Config::default()
+        };
+        let mut cmd = encode_command(
+            &tools,
+            dir.path(),
+            &c,
+            "testsrc2=size=480x270:rate=30:duration=14,format=yuv420p[v]",
+            "libx264",
+        );
+        let o = cmd.output()?;
+        ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let rows = parts(dir.path());
+        assert_eq!(rows.len(), 7);
+        let out = dir.path().join("Replay.mp4");
+        assemble(&tools, dir.path(), &rows[3..], &out, Some(7.5))?;
+        let meta = tools.probe(&out, &Cancel::default())?;
+        assert!(
+            (meta.duration - 7.5).abs() < 0.15,
+            "duration {}",
+            meta.duration
+        );
+        let shifted = dir.path().join("Shifted replay.mp4");
+        let duration = assemble_with_config(
+            &tools,
+            dir.path(),
+            &rows[3..],
+            &shifted,
+            1.292,
+            Some(6.5),
+            Some(&c),
+        )?;
+        assert!((duration - 6.5).abs() < 0.06, "duration {duration}");
+        Ok(())
+    }
+    #[test]
+    fn live_replay_uses_the_open_segment_and_continues() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let c = Config {
+            height: 360,
+            fps: 24,
+            mbps: 2,
+            system: false,
+            mic: false,
+            replay: true,
+            seconds: 10,
+            encoder: "libx264".into(),
+            ..Config::default()
+        };
+        let mut rec = Capture::start(
+            &tools,
+            d.path(),
+            c,
+            Some("testsrc2=size=320x180:rate=24:duration=30,realtime,format=yuv420p[v]"),
+        )?;
+        let temp = rec.dir.clone();
+        let clock = Instant::now();
+        while parts(&temp).is_empty() {
+            ensure!(clock.elapsed() < Duration::from_secs(8), "No live segments");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let saved = rec.replay(&tools, d.path())?;
+        let info = tools.probe(&saved, &Cancel::default())?;
+        assert!(
+            info.duration >= 2.0 && info.duration <= 6.0,
+            "duration {}",
+            info.duration
+        );
+        assert!(rec.child.try_wait()?.is_none());
+        assert!(rec.close(&tools, d.path(), false)?.is_none());
+        assert!(!temp.exists());
+        assert!(saved.is_file());
+        Ok(())
+    }
+    #[test]
+    fn recovers_only_recording_segments() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let app = Core::new(
+            d.path().join("app"),
+            d.path().join("videos"),
+            tools.clone(),
+            Arc::new(|_, _| {}),
+        )?;
+        let dir = app.cache.join(format!("capture-{}", uid()));
+        fs::create_dir(&dir)?;
+        let cfg = Config {
+            height: 360,
+            fps: 24,
+            system: false,
+            mic: false,
+            mbps: 2,
+            ..Config::default()
+        };
+        let mut c = encode_command(
+            &tools,
+            &dir,
+            &cfg,
+            "testsrc2=size=320x180:rate=24:duration=6,format=yuv420p[v]",
+            "libx264",
+        );
+        ensure!(c.output()?.status.success(), "No test capture");
+        fs::write(dir.join("mode"), "record")?;
+        app.recover_capture(&dir)?;
+        assert!(!dir.exists());
+        let clips = app.data.lock().library.clone();
+        assert_eq!(clips.len(), 1);
+        assert!((tools.probe(&clips[0].file, &Cancel::default())?.duration - 6.).abs() < 0.1);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("mode"), "replay")?;
+        app.recover_capture(&dir)?;
+        assert!(!dir.exists());
+        assert_eq!(app.data.lock().library.len(), 1);
+        Ok(())
+    }
+    fn audio_segments(
+        tools: &Tools,
+        dir: &Path,
+        c: &Config,
+        millis: usize,
+    ) -> Result<Vec<Segment>> {
+        let filter = format!(
+            "testsrc2=size=320x180:rate={}:duration={},format=yuv420p[v]",
+            c.fps,
+            millis / 1000 + 1
+        );
+        let mut child = encode_command(tools, dir, c, &filter, "libx264").spawn()?;
+        let mut pipe = child.stdin.take().unwrap();
+        // The live pipe supplies interleaved 48 kHz stereo i16 pairs.
+        let sources = usize::from(c.system) + usize::from(c.mic);
+        let data = vec![0u8; 48 * millis * sources * 2 * 2];
+        let sent = pipe.write_all(&data);
+        drop(pipe);
+        let o = child.wait_with_output()?;
+        ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        sent?;
+        Ok(parts(dir))
+    }
+
+    #[test]
+    fn single_audio_source_keeps_its_label() -> Result<()> {
+        let tools = Tools::from_dir(Path::new(""));
+        for (mic, label) in [(true, "Microphone"), (false, "System audio")] {
+            let dir = tempfile::tempdir()?;
+            let c = Config {
+                fps: 30,
+                mbps: 2,
+                system: !mic,
+                mic,
+                ..Config::default()
+            };
+            let rows = audio_segments(&tools, dir.path(), &c, 3500)?;
+            let out = dir.path().join("Single.mp4");
+            assemble(&tools, dir.path(), &rows, &out, None)?;
+            let info = tools.probe(&out, &Cancel::default())?;
+            assert_eq!(info.audio.len(), 1);
+            assert_eq!(info.audio[0].label, label);
+            assert!((info.duration - 3.5).abs() < 0.06);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_track_recording_and_replay_keep_segment_timing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let c = Config {
+            fps: 24,
+            mbps: 2,
+            system: true,
+            mic: true,
+            ..Config::default()
+        };
+        let rows = audio_segments(&tools, dir.path(), &c, 23500)?;
+        assert_eq!(rows.len(), 12);
+        for (name, selected, limit, seconds) in [
+            ("Full.mp4", &rows[..], None, 23.5),
+            ("Replay.mp4", &rows[3..], Some(15.25), 15.25),
+        ] {
+            let out = dir.path().join(name);
+            assemble(&tools, dir.path(), selected, &out, limit)?;
+            let info = tools.probe(&out, &Cancel::default())?;
+            assert!(
+                (info.duration - seconds).abs() < 0.06,
+                "{name}: {} s",
+                info.duration
+            );
+            assert_eq!(info.audio.len(), 2);
+            assert_eq!(info.audio[0].label, "System audio");
+            assert_eq!(info.audio[1].label, "Microphone");
+            assert!(info.audio.iter().all(|track| track.channels == 2));
+
+            // A replay's time limit can mask gaps by cutting frames off the end.
+            let mut probe = command(&tools.probe);
+            probe
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&out);
+            let pts = run(probe, 20, &Cancel::default(), |_| {})?;
+            let times = std::str::from_utf8(&pts)?
+                .lines()
+                .map(|s| s.trim().parse::<f64>())
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                times.len(),
+                (seconds * c.fps as f64).round() as usize,
+                "{name}"
+            );
+            for pair in times.windows(2) {
+                let delta = pair[1] - pair[0];
+                assert!(
+                    (delta - 1.0 / c.fps as f64).abs() < 0.002,
+                    "{name}: {pair:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; media-src 'self'; object-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+<title>ZP control</title>
+<link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="/mark.svg" alt="" title="ZP control" width="26" height="26"><span>ZP control <small id="appVer"></small></span><button type="button" class="ghost icon railToggle" data-act="rail" aria-label="Collapse sidebar" title="Collapse sidebar" aria-expanded="true"><i data-icon="panel-left"></i></button></div>
+  <nav id="nav" aria-label="App"></nav>
+  <div id="storage"></div>
+  <div id="foot"></div>
+</aside>
+<main>
+<header>
+  <div class="search" id="searchBox">
+    <i data-icon="search"></i><input id="query" placeholder="Search library" type="search" spellcheck="false" aria-label="Search">
+    <kbd>Ctrl K</kbd>
+  </div>
+  <div id="pageLabel" hidden></div>
+  <div id="recordAction"></div>
+</header>
+<section id="page" tabindex="-1" aria-live="polite"></section>
+</main>
+<dialog id="modal"></dialog>
+<div id="popup" hidden></div>
+<div id="toasts" aria-live="polite"></div>
+<div id="drop" hidden><div><i data-icon="folder-plus"></i><h2>Add to library</h2><p>Drop files here to review them before sharing.</p></div></div>
+<script src="/icons.js"></script>
+<script src="/plan.js"></script>
+<script src="/app.js"></script>
+</body></html>
