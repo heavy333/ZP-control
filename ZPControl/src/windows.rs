@@ -420,12 +420,13 @@ fn automatic_config(settings: &Value, game: &DetectedGame, available: &Value) ->
     Ok(cfg)
 }
 
+const NO_GAME: &str = "No game window found. Go to Capture to select a window or add a game.";
+
 fn manual_replay_game<'a>(
     games: &'a [DetectedGame],
     foreground: usize,
     available: &Value,
 ) -> Result<&'a DetectedGame> {
-    const NO_GAME: &str = "No game window found. Go to Capture to select a window or add a game.";
     ensure!(foreground != 0, "{}", NO_GAME);
     let sources = available.as_array().context(NO_GAME)?;
     // Focus and scanning are separate operations. Never use inconsistent
@@ -609,48 +610,42 @@ fn paste(app: &Core) -> Result<Vec<Value>> {
     app.ingest(vec![out], false, "")
 }
 fn start_replay_shortcut(app: &Arc<Core>, v: &Value) -> Result<Value> {
-    let result = (|| {
-        ensure!(app.capture.lock().is_none(), "Stop the current capture first.");
-        if v.is_object() {
-            let mut cfg = v.clone();
-            cfg["replay"] = json!(true);
-            return app.capture_action("record", &cfg);
-        }
-        ensure!(v.is_null(), "Start replay expects a capture config or null.");
-        let settings = app.data.lock().settings.clone();
-        let custom = custom_games(&settings["autoReplay"]);
-        let mut scanner = autogame::GameScanner::default();
-        let games = scanner.scan(&custom);
-        let foreground = unsafe { GetForegroundWindow() } as usize;
-        let available = sources();
-        let cfg = manual_replay_config(&settings, &games, foreground, &available)?;
-        let hwnd = cfg
-            .source
-            .strip_prefix("hwnd:")
-            .and_then(|id| id.parse::<usize>().ok());
-        let game = games.iter().find(|game| Some(game.hwnd) == hwnd);
-        let capture = serde_json::to_value(&cfg)?;
-        // Revalidate the pinned opening, without reselecting after a focus change.
-        let current_games = scanner.scan(&custom);
-        ensure!(
-            game.is_some_and(|game| {
-                current_games.iter().any(|current| {
-                    current.hwnd == game.hwnd
-                        && current.pid == game.pid
-                        && current.started == game.started
-                        && current.exe.as_str() == game.exe.as_str()
-                }) && autogame::still_running(game)
-            }) && sources().as_array().is_some_and(|list| {
-                list.iter().any(|source| source["id"].as_str() == Some(cfg.source.as_str()))
-            }),
-            "The game window changed. Choose a window or display in Capture and try again."
-        );
-        app.capture_action("record", &capture)
-    })();
-    if let Err(e) = &result {
-        app.notify("Replay didn't start", &format!("{e:#}"));
+    ensure!(app.capture.lock().is_none(), "Stop the current capture first.");
+    if v.is_object() {
+        let mut cfg = v.clone();
+        cfg["replay"] = json!(true);
+        return app.capture_action("record", &cfg);
     }
-    result
+    ensure!(v.is_null(), "Start replay expects a capture config or null.");
+    let settings = app.data.lock().settings.clone();
+    let custom = custom_games(&settings["autoReplay"]);
+    let mut scanner = autogame::GameScanner::default();
+    let games = scanner.scan(&custom);
+    let foreground = unsafe { GetForegroundWindow() } as usize;
+    let available = sources();
+    let cfg = manual_replay_config(&settings, &games, foreground, &available)?;
+    let hwnd = cfg
+        .source
+        .strip_prefix("hwnd:")
+        .and_then(|id| id.parse::<usize>().ok());
+    let game = games.iter().find(|game| Some(game.hwnd) == hwnd);
+    let capture = serde_json::to_value(&cfg)?;
+    // Revalidate the pinned opening, without reselecting after a focus change.
+    let current_games = scanner.scan(&custom);
+    ensure!(
+        game.is_some_and(|game| {
+            current_games.iter().any(|current| {
+                current.hwnd == game.hwnd
+                    && current.pid == game.pid
+                    && current.started == game.started
+                    && current.exe.as_str() == game.exe.as_str()
+            }) && autogame::still_running(game)
+        }) && sources().as_array().is_some_and(|list| {
+            list.iter().any(|source| source["id"].as_str() == Some(cfg.source.as_str()))
+        }),
+        "The game window changed. Choose a window or display in Capture and try again."
+    );
+    app.capture_action("record", &capture)
 }
 
 pub fn handle(app: &Arc<Core>, op: &str, v: Value) -> Result<Value> {
@@ -784,6 +779,7 @@ fn web_request(
             "/plan.js" => ("text/javascript", include_bytes!("../../ZPC-ui/plan.js")),
             "/icons.js" => ("text/javascript", include_bytes!("../../ZPC-ui/icons.js")),
             "/inter.woff2" => ("font/woff2", include_bytes!("../../ZPC-ui/inter.woff2")),
+            "/banners.png" => ("image/png", include_bytes!("../../ZPC-ui/banners.png")),
             "/mark.svg" => ("image/svg+xml", include_bytes!("../../resources/mark.svg")),
             "/dusk.svg" => ("image/svg+xml", include_bytes!("../../ZPC-ui/dusk.svg")),
             _ => bail!("Unknown asset."),
@@ -845,7 +841,14 @@ fn webview(
             let app=core.clone();
             thread::spawn(move||{
                 let result=app.handle(&op,msg["value"].clone());
-                let response=match result{Ok(data)=>json!({"id":id,"data":data}),Err(e)=>json!({"id":id,"error":format!("{e:#}")})};
+                let response = match result {
+                    Ok(data) => json!({"id":id,"data":data}),
+                    Err(e) if op=="startReplayShortcut" || op=="replay" => {
+                        let title = if op=="replay" { "Replay couldn't be saved" } else { "Replay didn't start" };
+                        json!({"id":id,"error":format!("{e:#}"),"replayError":title})
+                    }
+                    Err(e) => json!({"id":id,"error":format!("{e:#}")}),
+                };
                 (app.event)("reply",response);
             });
         }).build(window).map_err(|e|anyhow!("Cannot open the WebView2 window. Install Microsoft Edge WebView2 Runtime and retry. {e}"))?;
@@ -1239,6 +1242,13 @@ pub fn start() -> Result<()> {
                         replay_monitor=Some(poll_replay_offers(&core));
                         if let Some(paths)=files.take().filter(|v|!v.is_empty()){let app=core.clone();thread::spawn(move||pick(&app,paths));}
                         if !core.tools.ff.exists()||!core.tools.probe.exists(){core.note("The media folder is missing. Run Setup again or extract the complete ZIP.");}
+                    } else if let Some(title) = value["replayError"].as_str() {
+                        // Only suppress the in-app error if the overlay accepted it.
+                        let settings = core.data.lock().settings.clone();
+                        let shown = hud.notify(&json!({"title":title,"body":value["error"]}), &settings);
+                        let mut reply = value;
+                        reply["notified"] = json!(shown);
+                        deliver(&view,"reply",&reply);
                     } else {
                         deliver(&view,"reply",&value);
                     }
@@ -1334,14 +1344,20 @@ pub fn start() -> Result<()> {
                 }
                 "replaySaved"=>{
                     let settings_value=core.data.lock().settings.clone();
-                    hud.saved(&settings_value);
+                    if let Some(shown) = hud.saved(&settings_value) {
+                        deliver(&view, "replayFeedback", &json!(shown));
+                    }
                     if replay_sound_enabled(&settings_value) {
                         play_replay_sound();
                     }
                 }
                 "notify"=>{
                     let settings_value=core.data.lock().settings.clone();
-                    hud.notify(&value,&settings_value);
+                    let fallback = value["title"] == "Replay saved" && !hud.has_replay();
+                    let shown = hud.notify(&value,&settings_value);
+                    if fallback {
+                        deliver(&view, "replayFeedback", &json!(shown));
+                    }
                 }
                 "clipboard"=>if set_clipboard_string(value.as_str().unwrap_or_default()).is_err(){core.note("The clipboard is busy. Copy your link from Transfers.")},
                 "capture"=>{

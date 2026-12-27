@@ -129,19 +129,48 @@ function call(op, value = null) {
     }
   });
 }
-function toast(text, style = "") {
+// Native banners are click-through. Keep an accessible confirmation in the
+// existing live region, and a visible fallback when a banner cannot be shown.
+function announce(text) {
+  const item = document.createElement("span");
+  item.className = "noticeReader";
+  item.textContent = text;
+  $("#toasts").append(item);
+  setTimeout(() => item.remove(), 6500);
+}
+function toast(text, style = "", title = "") {
   const host = $("#modal").open ? $("#modal") : document.body;
+  const t = $("#toasts");
+  if (t.parentNode !== host) host.append(t);
   const item = document.createElement("div");
   item.className = "toast " + style;
-  item.innerHTML = icon(style ? "circle-alert" : "check", 17) + `<span>${esc(text)}</span>`;
-  const t = $("#toasts");
-  host.append(t);
+  const symbol = title
+    ? '<span aria-hidden="true" class="toastSymbol"></span>'
+    : icon(style === "bad" ? "circle-alert" : style === "pending" ? "history" : "check", 19);
+  item.innerHTML = symbol + `<span>${title ? `<strong>${esc(title)}</strong>` : ""}${esc(text)}</span>`;
+  const previous = t.lastElementChild;
+  if (previous?.className === item.className && previous.textContent === item.textContent)
+    previous.remove();
   t.append(item);
-  setTimeout(() => item.remove(), style ? 6500 : 3000);
+  const visible = t.querySelectorAll(".toast");
+  if (visible.length > 4) visible[0].remove();
+  if (style !== "pending") {
+    setTimeout(() => {
+      if (!item.isConnected) return;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return item.remove();
+      item.classList.add("leaving");
+      setTimeout(() => item.remove(), 160);
+    }, style === "bad" || style === "game" ? 6500 : 3400);
+  }
+  return item;
 }
 function report(err) {
   const message = err?.message || String(err);
-  if (message !== "Canceled") toast(message, "bad");
+  if (message === "Canceled") return;
+  if (err?.notified) return announce(message);
+  if (err?.replayError && message.startsWith("No game window found."))
+    return toast("Pick a window or add a game in Capture.", "game", "No game found");
+  toast(message, "bad", err?.replayError || "");
 }
 function go(fn) {
   Promise.resolve().then(fn).catch(report);
@@ -4316,12 +4345,16 @@ async function saveReplay(seconds = null, target) {
   replayBusy = true;
   capBusy = true;
   const buttons = $$('[data-act="replay"],[data-act="replay15"],[data-act="replay30"],[data-act="replay60"]');
+  let progress;
+  const timer = setTimeout(() => {
+    if (!inTray && !document.hidden) progress = toast("Saving replay…", "pending");
+  }, 450);
   try {
     buttons.forEach((b) => (b.disabled = true));
-    toast("Saving replay…");
     await call("replay", seconds ? { seconds } : null);
-    toast(autoUploads() ? "Replay saved · Check Transfers for your link" : "Replay saved on this PC");
   } finally {
+    clearTimeout(timer);
+    progress?.remove();
     replayBusy = false;
     capBusy = false;
     buttons.forEach((b) => (b.disabled = false));
@@ -5069,7 +5102,10 @@ function receive(kind, v) {
     const p = pending.get(v.id);
     pending.delete(v.id);
     if (p) {
-      if (v.error) p.reject(Error(v.error));
+      if (v.error) p.reject(Object.assign(Error(v.error), {
+        notified: v.notified === true,
+        replayError: v.replayError,
+      }));
       else p.resolve(v.data);
     }
     return;
@@ -5123,6 +5159,13 @@ function receive(kind, v) {
       const waiting = (jobs) => jobs.filter((j) => j.automatic && j.stage === "Waiting for account")
         .map((j) => j.id).join(",");
       if (waiting(previous) !== waiting(v)) go(refreshWaitingClips);
+      break;
+    }
+    case "replayFeedback": {
+      if (inTray || document.hidden) return;
+      const detail = autoUploads() ? "Check Transfers for your link." : "Saved on this PC.";
+      if (v) announce("Replay saved. " + detail);
+      else toast(detail, "saved", "Replay saved");
       break;
     }
     case "autoUploaded":

@@ -18,6 +18,12 @@ When several games are open, focus the one you want. If a single recognized game
 
 To remap a shortcut, open **Settings > Shortcuts**, select the action and press the keys or mouse side button. Escape cancels. Backspace or Delete clears the binding. Save your changes. A game can still receive a mouse side button you use for clipping.
 
+## Replay notifications
+
+In **Settings > Windows**, use **Show replay tips in games** to see your shortcut when replay starts and a checkmark when a clip is saved. **ZP control notifications** controls other messages, including the hint when no game is found. You can turn the save sound on or off separately.
+
+Banners appear in the corner of your screen in windowed and borderless games. They follow your Windows animation settings and let clicks pass through to the game.
+
 ## Where the replay is kept
 
 While replay is running, expand **Advanced settings**. **Replay buffer** shows how many seconds ZP control keeps and whether it uses RAM or disk. **Frame conversion** shows whether the GPU or CPU prepares frames for the encoder. See [performance and memory use](Performance.md) for measurements and fallback conditions.

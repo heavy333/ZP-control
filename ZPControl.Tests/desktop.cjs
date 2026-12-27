@@ -94,6 +94,7 @@ readline.createInterface({ input: rust.stdout }).on("line", (line) => {
 });
 const mime = {
   ".svg": "image/svg+xml",
+  ".png": "image/png",
   ".html": "text/html",
   ".js": "text/javascript",
   ".css": "text/css",
@@ -272,10 +273,13 @@ async function start() {
     const f = p === "/mark.svg" ? path.resolve(ui, "../resources/mark.svg") : path.join(ui, p === "/" ? "index.html" : p);
     return r.fulfill({ contentType: mime[path.extname(f)], body: fs.readFileSync(f) });
   });
-  let captureRequests = null, deletePlan;
+  let captureRequests = null, replayErrorShown = null, deletePlan;
   const deleteRequests = [];
   await client.exposeFunction("relay", async (msg) => {
     const a = JSON.parse(msg);
+    if (a.op === "startReplayShortcut" && replayErrorShown !== null)
+      return {id:a.id, error:"No game window found. Go to Capture to select a window or add a game.",
+        replayError:"Replay didn't start", notified: replayErrorShown};
     if (a.op === "sources") return { id: a.id, data: [
       { id: "hwnd:1", name: "Synthetic Game", width: 1280, height: 720, kind: "Window" },
       { id: "hmonitor:2", name: "Display 2", width: 1920, height: 1080, kind: "Display" },
@@ -869,6 +873,36 @@ async function start() {
   }
   assert.match(await $("button#addAutoGame").textContent(), /add/i);
   await snap("capture");
+  // A replay launched from Capture can fail before there's a game. Windows
+  // reports whether its click-through banner was actually presented.
+  const startReplay = $('#page [data-act="startReplay"]');
+  const clearFeedback = () => page.evaluate(() => document.querySelector("#toasts").replaceChildren());
+  await clearFeedback();
+  replayErrorShown = true;
+  await startReplay.click();
+  await $("#toasts .noticeReader").filter({ hasText: "No game window found" }).waitFor({ state: "attached" });
+  assert.equal(await $("#toasts .toast").count(), 0, "One visual confirmation per action");
+  replayErrorShown = false;
+  await startReplay.focus();
+  await page.keyboard.press("Enter");
+  const noGame = $("#toasts .toast.game");
+  await noGame.waitFor();
+  assert.match(await noGame.innerText(), /No game found[\s\S]*Capture/);
+  assert(await startReplay.evaluate(el => document.activeElement === el));
+  await startReplay.click();
+  await page.waitForFunction(() => !capBusy);
+  assert.equal(await noGame.count(), 1);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await clearFeedback();
+  await page.evaluate(() => window.receiveZipline("replayFeedback", false));
+  const savedNotice = $("#toasts .toast.saved");
+  await savedNotice.waitFor();
+  assert.match(await savedNotice.innerText(), /Replay saved/);
+  assert.equal(await savedNotice.evaluate(el => el.getAnimations({subtree:true}).length), 0);
+  await clearFeedback();
+  replayErrorShown = null;
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+
   await expandAdvanced("captureAdvanced", ["#cap_mbps", "#capEnc"]);
   const gameOnly = $("#cap_gameOnly");
   assert(await gameOnly.isHidden(), "Manual controls start collapsed");
@@ -965,6 +999,9 @@ async function start() {
   await $('#page .primary[data-act="replay"]').click();
   await page.waitForFunction(() => !replayBusy);
   assert.deepEqual(captureRequests, ["bookmark", "replay"]);
+  await page.evaluate(() => window.receiveZipline("replayFeedback", true));
+  assert.equal(await $("#toasts .toast.pending,#toasts .toast.saved").count(), 0);
+  assert.match(await $("#toasts .noticeReader").last().innerText(), /Replay saved/);
   captureRequests = null;
   for (const root of ["header", "#page"]) {
     const stop = button("stopCapture", root);

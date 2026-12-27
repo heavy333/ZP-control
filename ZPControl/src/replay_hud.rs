@@ -32,7 +32,51 @@ struct Notice {
     secondary: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Symbol {
+    Saved,
+    Game,
+    Replay,
+    Recording,
+    Warning,
+    Link,
+    Info,
+}
+
 impl Notice {
+    fn symbol(&self) -> Symbol {
+        match self.title.as_str() {
+            "Replay saved"
+            | "Recording saved"
+            | "Recording recovered"
+            | "Export saved"
+            | "Saved to Library"
+            | "Saved on this PC and in Library" => Symbol::Saved,
+            "No game found" => Symbol::Game,
+            "Replay started" | "Automatic replay started" | "Replay on" => Symbol::Replay,
+            "Recording started" => Symbol::Recording,
+            "Replay didn't start"
+            | "Replay couldn't be saved"
+            | "Capture ended"
+            | "Upload failed"
+            | "Export failed"
+            | "Upload needs attention"
+            | "Preview failed · link available"
+            | "Link ready · preview unavailable"
+            | "Link ready · preview unconfirmed" => Symbol::Warning,
+            title if title.starts_with("Replay on ") => Symbol::Replay,
+            title if title.starts_with("Link ready") || title.ends_with(" ready") => Symbol::Link,
+            _ => Symbol::Info,
+        }
+    }
+
+    fn lifetime(&self) -> u32 {
+        match self.symbol() {
+            Symbol::Game | Symbol::Warning => 4_800,
+            _ => 3_600,
+        }
+    }
+
     fn notification(value: &Value, settings: &Value, active_replay: bool) -> Option<Self> {
         if settings["notify"] == false {
             return None;
@@ -48,6 +92,12 @@ impl Notice {
             return None;
         }
         let secondary = clean(value["body"].as_str().unwrap_or_default());
+        if title == "Replay didn't start" && secondary == super::NO_GAME {
+            return Some(Self {
+                title: "No game found".to_owned(),
+                secondary: "Pick a window or add a game in Capture.".to_owned(),
+            });
+        }
         if title.is_empty() {
             return (!secondary.is_empty()).then_some(Self {
                 title: secondary,
@@ -110,6 +160,24 @@ struct Queue(VecDeque<Entry>);
 impl Queue {
     // The front entry owns the visible window and the running timer.
     fn push(&mut self, entry: Entry) -> bool {
+        // A game opening makes a missing-game message obsolete. Saving
+        // replaces the tip immediately, even during the initial animation.
+        let saved = entry.notice.title == "Replay saved";
+        if saved || entry.notice.symbol() == Symbol::Replay {
+            let stale = |other: &Entry| {
+                other.notice.symbol() == Symbol::Game
+                    || (saved
+                        && other.replay == entry.replay
+                        && (other.notice.symbol() == Symbol::Replay
+                            || (entry.replay.is_some() && other.notice.title == "Replay saved")))
+            };
+            let replaced = self.0.front().is_some_and(stale);
+            self.0.retain(|e| !stale(e));
+            if replaced {
+                self.0.push_front(entry);
+                return true;
+            }
+        }
         if self
             .0
             .iter()
@@ -148,47 +216,72 @@ fn should_show_start(last_started: Option<u64>, info: &CaptureInfo) -> bool {
     last_started != Some(info.started)
 }
 
-#[cfg(windows)]
+#[path = "hud_layer.rs"]
+mod layer;
+
 mod platform {
-    use super::{Entry, Queue};
+    use super::{
+        layer::{Frame, Layer},
+        Entry, Queue,
+    };
     use std::{
         cell::{Cell, RefCell},
         mem::size_of,
         ptr,
+        time::Instant,
     };
     use windows_sys::Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
-            EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject,
-            SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, ValidateRect, DT_END_ELLIPSIS,
-            DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HGDIOBJ, HMONITOR,
-            MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
+            GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            MONITOR_DEFAULTTOPRIMARY,
         },
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
-            GetForegroundWindow, RegisterClassExW, SetLayeredWindowAttributes, SetTimer,
-            SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            UnregisterClassW, GWLP_USERDATA, HWND_TOPMOST, HTTRANSPARENT, LWA_ALPHA,
-            SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-            WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT,
-            WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP, WNDCLASSEXW,
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
+                GetWindowLongPtrW, IsWindow, KillTimer, RegisterClassExW, SetTimer,
+                SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW,
+                UnregisterClassW, GWLP_USERDATA, HTTRANSPARENT, SPI_GETCLIENTAREAANIMATION,
+                SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
+                WM_ERASEBKGND, WM_NCHITTEST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
+            },
         },
     };
 
     const CLASS_NAME: &str = "ZiplineDesktopReplayHud";
-    const WIDTH: i32 = 396;
-    const HEIGHT: i32 = 98;
-    const MARGIN: i32 = 18;
     const TIMER_ID: usize = 0x5a50;
-    const HIDE_MS: u32 = 3_600;
+
+    fn animations_enabled() -> bool {
+        let mut enabled = 0i32;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                ptr::from_mut(&mut enabled).cast(),
+                0,
+            ) != 0
+                && enabled != 0
+        }
+    }
+
+    struct Active {
+        layer: Layer,
+        start: Instant,
+        lifetime: u32,
+        motion: bool,
+        origin: Option<Frame>,
+        last: Option<Frame>,
+    }
 
     struct Window {
         hwnd: Cell<HWND>,
         timer: Cell<usize>,
         queue: RefCell<Queue>,
+        active: RefCell<Option<Active>>,
     }
 
     impl Window {
@@ -196,49 +289,80 @@ mod platform {
             let hwnd = self.hwnd.get();
             if !hwnd.is_null() {
                 unsafe {
-                    let _ = KillTimer(hwnd, self.timer.get());
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    KillTimer(hwnd, self.timer.get());
+                    ShowWindow(hwnd, SW_HIDE);
                 }
             }
+            self.active.borrow_mut().take();
             self.queue.borrow_mut().0.clear();
         }
 
-        fn present(&self) {
+        fn prepare(&self) -> Option<Active> {
+            let queue = self.queue.borrow();
+            let entry = queue.0.front()?;
+            let (work, dpi) = monitor_work_area(&entry.source)?;
+            let layer = Layer::new(&entry.notice, work, dpi)?;
+            let motion = animations_enabled();
+            Some(Active {
+                layer,
+                start: Instant::now(),
+                lifetime: entry.notice.lifetime(),
+                motion,
+                origin: self.active.borrow().as_ref().and_then(|a| a.last),
+                last: None,
+            })
+        }
+
+        fn present(&self) -> bool {
             let hwnd = self.hwnd.get();
             if hwnd.is_null() {
-                return;
+                return false;
             }
-            // KillTimer doesn't remove an already posted WM_TIMER. Change the
-            // identifier so a late message can't dismiss the next notice.
-            unsafe { KillTimer(hwnd, self.timer.get()) };
+            let Some(active) = self.prepare() else {
+                self.hide();
+                return false;
+            };
+            // Never expose the banner on a captured display, even for one frame.
+            if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+                self.hide();
+                return false;
+            }
+            self.active.replace(Some(active));
+            if !self.tick() {
+                return false;
+            }
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            true
+        }
+
+        fn tick(&self) -> bool {
+            let hwnd = self.hwnd.get();
+            unsafe {
+                KillTimer(hwnd, self.timer.get());
+            }
+            // KillTimer doesn't retract a message already in the queue.
             let timer = self.timer.get().wrapping_add(1).max(TIMER_ID);
             self.timer.set(timer);
-            let source = self.queue.borrow().0.front().map(|e| e.source.clone());
-            let work = source.as_deref().and_then(monitor_work_area);
-            let Some(work) = work else {
-                self.hide();
-                return;
+            let Some(mut active) = self.active.take() else {
+                return false;
             };
-            unsafe {
-                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0
-                    || SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        work.right - WIDTH - MARGIN,
-                        work.top + MARGIN,
-                        WIDTH,
-                        HEIGHT,
-                        SWP_NOACTIVATE,
-                    ) == 0
-                    || SetTimer(hwnd, timer, HIDE_MS, None) == 0
-                {
-                    self.hide();
-                    return;
-                }
-                let _ = InvalidateRect(hwnd, ptr::null(), 0);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = UpdateWindow(hwnd);
+            let elapsed = active.start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let Some(frame) = Frame::at(elapsed, active.lifetime, active.motion, active.origin)
+            else {
+                self.queue.borrow_mut().0.pop_front();
+                return self.present();
+            };
+            active.last = Some(frame);
+            if !active.layer.show(hwnd, frame)
+                || unsafe { SetTimer(hwnd, timer, frame.next_ms, None) } == 0
+            {
+                self.hide();
+                return false;
             }
+            self.active.replace(Some(active));
+            true
         }
     }
 
@@ -257,13 +381,12 @@ mod platform {
             }
         }
 
-        pub(super) fn show(&mut self, entry: Entry) {
+        pub(super) fn show(&mut self, entry: Entry) -> bool {
             let Some(window) = self.ensure_window() else {
-                return;
+                return false;
             };
-            if window.queue.borrow_mut().push(entry) {
-                window.present();
-            }
+            let first = window.queue.borrow_mut().push(entry);
+            !first || window.present()
         }
 
         pub(super) fn refresh(&self, replay: Option<u64>, notify: bool) {
@@ -311,8 +434,8 @@ mod platform {
                     WS_POPUP,
                     0,
                     0,
-                    WIDTH,
-                    HEIGHT,
+                    1,
+                    1,
                     ptr::null_mut(),
                     ptr::null_mut(),
                     self.instance,
@@ -321,19 +444,11 @@ mod platform {
                 if hwnd.is_null() {
                     return None;
                 }
-                if SetLayeredWindowAttributes(hwnd, 0, 250, LWA_ALPHA) == 0 {
-                    let _ = DestroyWindow(hwnd);
-                    return None;
-                }
-                // Windows owns the region only when the call succeeds.
-                let region = CreateRoundRectRgn(0, 0, WIDTH + 1, HEIGHT + 1, 24, 24);
-                if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
-                    let _ = DeleteObject(region);
-                }
                 self.window = Some(Box::new(Window {
                     hwnd: Cell::new(hwnd),
                     timer: Cell::new(TIMER_ID),
                     queue: RefCell::default(),
+                    active: RefCell::default(),
                 }));
                 let state = ptr::from_ref(self.window.as_deref()?) as isize;
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state);
@@ -375,7 +490,7 @@ mod platform {
         value.parse().ok().filter(|id| *id != 0)
     }
 
-    fn monitor_work_area(source: &str) -> Option<RECT> {
+    fn monitor_work_area(source: &str) -> Option<(RECT, u32)> {
         capture_work_area(source)
             .or_else(|| {
                 work_area(unsafe {
@@ -387,7 +502,7 @@ mod platform {
             })
     }
 
-    fn capture_work_area(source: &str) -> Option<RECT> {
+    fn capture_work_area(source: &str) -> Option<(RECT, u32)> {
         let monitor = if let Some(id) = source.strip_prefix("hwnd:").and_then(parse_id) {
             let hwnd = id as HWND;
             if unsafe { IsWindow(hwnd) } == 0 {
@@ -402,7 +517,7 @@ mod platform {
         work_area(monitor)
     }
 
-    fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    fn work_area(monitor: HMONITOR) -> Option<(RECT, u32)> {
         if monitor.is_null() {
             return None;
         }
@@ -412,8 +527,11 @@ mod platform {
             return None;
         }
         let work = info.rcWork;
-        (work.right - work.left >= WIDTH + MARGIN && work.bottom - work.top >= HEIGHT + MARGIN)
-            .then_some(work)
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } < 0 {
+            dpi_x = 96;
+        }
+        Some((work, dpi_x))
     }
 
     unsafe fn with_window_state<T>(hwnd: HWND, read: impl FnOnce(&Window) -> T) -> Option<T> {
@@ -431,16 +549,22 @@ mod platform {
             WM_TIMER => {
                 with_window_state(hwnd, |window| {
                     if wparam == window.timer.get() {
-                        window.queue.borrow_mut().0.pop_front();
-                        window.present();
+                        window.tick();
                     }
                 });
                 0
             }
             WM_NCHITTEST => HTTRANSPARENT as LRESULT,
             WM_ERASEBKGND => 1,
-            WM_PAINT => {
-                paint(hwnd);
+            WM_SETTINGCHANGE => {
+                with_window_state(hwnd, |window| {
+                    if !animations_enabled() && window.active.borrow().is_some() {
+                        if let Some(active) = window.active.borrow_mut().as_mut() {
+                            active.motion = false;
+                        }
+                        window.tick();
+                    }
+                });
                 0
             }
             WM_CLOSE => {
@@ -461,151 +585,8 @@ mod platform {
         }
     }
 
-    struct GdiObject(HGDIOBJ);
-
-    impl Drop for GdiObject {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = DeleteObject(self.0);
-            }
-        }
-    }
-
-    struct Selection {
-        dc: HDC,
-        previous: HGDIOBJ,
-    }
-
-    impl Selection {
-        fn new(dc: HDC, object: HGDIOBJ) -> Self {
-            Self {
-                dc,
-                previous: unsafe { SelectObject(dc, object) },
-            }
-        }
-    }
-
-    impl Drop for Selection {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = SelectObject(self.dc, self.previous);
-            }
-        }
-    }
-
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn color(red: u8, green: u8, blue: u8) -> u32 {
-        red as u32 | (green as u32) << 8 | (blue as u32) << 16
-    }
-
-    fn fill(dc: HDC, bounds: &RECT, rgb: u32) {
-        let brush = GdiObject(unsafe { CreateSolidBrush(rgb) } as HGDIOBJ);
-        if !brush.0.is_null() {
-            unsafe {
-                FillRect(dc, bounds, brush.0 as HBRUSH);
-            }
-        }
-    }
-
-    fn draw_line(dc: HDC, text: &str, top: i32, size: i32, weight: i32, text_color: u32) {
-        if text.is_empty() {
-            return;
-        }
-        let value = wide(text);
-        let mut bounds = RECT {
-            left: 21,
-            top,
-            right: WIDTH - 17,
-            bottom: top + size + 8,
-        };
-        let face = wide("Segoe UI");
-        let font = GdiObject(unsafe {
-            CreateFontW(
-                -size,
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                4,
-                0,
-                face.as_ptr(),
-            )
-        } as HGDIOBJ);
-        if font.0.is_null() {
-            return;
-        }
-        let _selection = Selection::new(dc, font.0);
-        unsafe {
-            let _ = SetTextColor(dc, text_color);
-            let _ = DrawTextW(
-                dc,
-                value.as_ptr(),
-                value.len() as i32 - 1,
-                &mut bounds,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-        }
-    }
-
-    fn paint(hwnd: HWND) {
-        unsafe {
-            let mut paint: PAINTSTRUCT = std::mem::zeroed();
-            let dc = BeginPaint(hwnd, &mut paint);
-            if dc.is_null() {
-                return;
-            }
-            let painted = with_window_state(hwnd, |window| {
-                let bounds = RECT {
-                    left: 0,
-                    top: 0,
-                    right: WIDTH,
-                    bottom: HEIGHT,
-                };
-                fill(dc, &bounds, color(17, 26, 45));
-                fill(
-                    dc,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: WIDTH,
-                        bottom: 1,
-                    },
-                    color(59, 90, 136),
-                );
-                fill(
-                    dc,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: 4,
-                        bottom: HEIGHT,
-                    },
-                    color(115, 177, 255),
-                );
-                let _ = SetBkMode(dc, TRANSPARENT as i32);
-                let queue = window.queue.borrow();
-                if let Some(entry) = queue.0.front() {
-                    let notice = &entry.notice;
-                    let offset = if notice.secondary.is_empty() { 12 } else { 0 };
-                    draw_line(dc, "ZP control", 9 + offset, 14, 600, color(139, 195, 255));
-                    draw_line(dc, &notice.title, 31 + offset, 19, 600, color(248, 251, 255));
-                    draw_line(dc, &notice.secondary, 59, 15, 400, color(202, 217, 240));
-                }
-            });
-            if painted.is_none() {
-                let _ = ValidateRect(hwnd, ptr::null());
-            }
-            let _ = EndPaint(hwnd, &paint);
-        }
     }
 }
 
@@ -658,30 +639,35 @@ impl Hud {
         });
     }
 
-    pub(super) fn notify(&mut self, value: &serde_json::Value, settings: &serde_json::Value) {
-        if let Some(notice) = Notice::notification(value, settings, self.current.is_some()) {
+    pub(super) fn notify(&mut self, value: &Value, settings: &Value) -> bool {
+        Notice::notification(value, settings, self.current.is_some()).is_some_and(|notice| {
             self.platform.show(Entry {
                 notice,
                 source: self.source.clone(),
                 replay: None,
-            });
-        }
+            })
+        })
     }
 
-    pub(super) fn saved(&mut self, settings: &serde_json::Value) {
+    pub(super) fn has_replay(&self) -> bool {
+        self.current.is_some()
+    }
+
+    // Without a replay HUD the normal notification carries the receipt.
+    // If both are off, still acknowledge the action inside the app.
+    pub(super) fn saved(&mut self, settings: &Value) -> Option<bool> {
         if !hud_enabled(settings) {
             self.current = None;
             self.platform.refresh(None, settings["notify"] != false);
-            return;
         }
         let Some(info) = self.current.as_ref() else {
-            return;
+            return (settings["notify"] == false).then_some(false);
         };
-        self.platform.show(Entry {
+        Some(self.platform.show(Entry {
             notice: Notice::saved(info),
             source: self.source.clone(),
             replay: Some(info.started),
-        });
+        }))
     }
 }
 
@@ -732,7 +718,10 @@ mod tests {
     #[test]
     fn repeated_capture_updates_preserve_other_notices_without_restarting_the_timer() {
         let entry = |title: &str, replay| Entry {
-            notice: Notice { title: title.into(), secondary: String::new() },
+            notice: Notice {
+                title: title.into(),
+                secondary: String::new(),
+            },
             source: String::new(),
             replay,
         };
@@ -804,5 +793,49 @@ mod tests {
         let unknown = CaptureInfo::from_capture(&capture("")).unwrap();
         // The permanent brand line already identifies ZP control.
         assert!(Notice::saved(&unknown).secondary.is_empty());
+    }
+
+    #[test]
+    fn replay_error_keeps_the_action_and_other_failures_keep_their_reason() {
+        let event = |s: &str| json!({"title":"Replay didn't start", "body":s});
+        let missing =
+            Notice::notification(&event(super::super::NO_GAME), &json!({}), false).unwrap();
+        assert_eq!(missing.title, "No game found");
+        assert_eq!(missing.symbol(), Symbol::Game);
+        assert!(missing.secondary.contains("Capture"));
+        let issue = Notice::notification(&event("Device missing"), &json!({}), false).unwrap();
+        assert_eq!(issue.symbol(), Symbol::Warning);
+        assert_eq!(issue.secondary, "Device missing");
+        assert!(
+            missing.lifetime()
+                > Notice::saved(&CaptureInfo::from_capture(&capture("")).unwrap()).lifetime()
+        );
+    }
+
+    #[test]
+    fn save_replaces_start_for_the_same_capture_without_losing_other_notices() {
+        let info = CaptureInfo::from_capture(&capture("Game")).unwrap();
+        let entry = |notice| Entry {
+            notice,
+            source: String::new(),
+            replay: Some(info.started),
+        };
+        let mut queue = Queue::default();
+        assert!(queue.push(entry(Notice::start(&info, &json!({})))));
+        assert!(!queue.push(Entry {
+            notice: Notice {
+                title: "Link ready".into(),
+                secondary: String::new()
+            },
+            source: String::new(),
+            replay: None
+        }));
+        assert!(queue.push(entry(Notice::saved(&info))));
+        assert!(queue.push(entry(Notice::saved(&info))));
+        assert_eq!(queue.0.len(), 2);
+        assert_eq!(queue.0[0].notice.symbol(), Symbol::Saved);
+        assert!(queue.refresh(None, true));
+        assert_eq!(queue.0.len(), 1);
+        assert_eq!(queue.0[0].notice.symbol(), Symbol::Link);
     }
 }
