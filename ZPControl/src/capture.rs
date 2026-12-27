@@ -399,11 +399,12 @@ impl VideoPath {
         }
     }
 
-    fn filters(self, fps: u32, audio_epoch: Option<u64>) -> String {
+    fn filters(self, fps: u32, capture_epoch: Option<u64>) -> String {
         // Windows Graphics Capture starts its clock at the first texture. The
         // raw audio input can already contain hundreds of milliseconds by then.
         // Align once at startup and preserve the original frame intervals.
-        let rate = if let Some(ms) = audio_epoch {
+        // Silent replay also needs the same clock as the hotkey.
+        let rate = if let Some(ms) = capture_epoch {
             format!("setpts='PTS+clip(RTCSTART/1000000-{ms}/1000,0,8)/TB',fps={fps}:start_time=0")
         } else {
             format!("fps={fps}")
@@ -462,7 +463,7 @@ fn graph(c: &Config, path: VideoPath) -> Result<String> {
     );
     let w = c.height * 16 / 9;
     Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},{}[v]",
-        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps,(c.system || c.mic).then(now))))
+        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps,(c.system || c.mic || c.replay).then(now))))
 }
 #[cfg(test)]
 fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder: &str) -> Command {
@@ -1011,7 +1012,7 @@ impl Capture {
         check()?;
         // The aligned stream includes the device startup interval. Bookmarks
         // must use that same origin, even when the first packets arrive late.
-        if !(rec.config.system || rec.config.mic) {
+        if !(rec.config.system || rec.config.mic || rec.config.replay) {
             rec.started = now();
             rec.clock = Instant::now();
         }
@@ -1088,36 +1089,27 @@ impl Capture {
 
     #[cfg(test)]
     fn replay(&mut self, tools: &Tools, folder: &Path) -> Result<PathBuf> {
-        self.replay_seconds(tools, folder, None)
+        if let Some(buffer) = &self.buffer {
+            let snapshot = buffer.snapshot(self.config.seconds, self.config.fps, false)?;
+            let out = self.output(folder, true);
+            save_snapshot(tools, &out, &snapshot, &audio_labels(&self.config))?;
+            return Ok(out);
+        }
+        self.replay_from_disk(tools, folder, None)
     }
 
-    fn replay_seconds(
+    fn replay_from_disk(
         &mut self,
         tools: &Tools,
         folder: &Path,
         requested: Option<u32>,
     ) -> Result<PathBuf> {
-        self.replay_inner(tools, folder, requested, requested.is_some())
-    }
-
-    fn replay_inner(
-        &mut self,
-        tools: &Tools,
-        folder: &Path,
-        requested: Option<u32>,
-        strict: bool,
-    ) -> Result<PathBuf> {
+        let strict = requested.is_some();
         let seconds = requested.unwrap_or(self.config.seconds);
         ensure!(
             seconds <= self.config.buffer_seconds,
             "Choose a shorter replay."
         );
-        if let Some(buffer) = &self.buffer {
-            let snapshot = buffer.snapshot(seconds, self.config.fps, strict)?;
-            let out = self.output(folder, true);
-            save_snapshot(tools, &out, &snapshot, &audio_labels(&self.config))?;
-            return Ok(out);
-        }
         // Wait for the open keyframe segment so the event at the hotkey isn't lost.
         let first = retained_parts(&self.dir);
         let last_end = first.last().map(|s| s.end).unwrap_or_default();
@@ -1135,7 +1127,9 @@ impl Capture {
         let end = rows.last().unwrap().end;
         let event = (end - start.elapsed().as_secs_f64()).clamp(last_end.max(0.1), end.max(0.1));
         let selected = select_replay_rows(&rows, event, seconds, strict)?;
-        let first = selected.first().context("No video is available for this replay yet.")?;
+        let first = selected
+            .first()
+            .context("No video is available for this replay yet.")?;
         let out = self.output(folder, true);
         let available = ((event + 0.20).min(end) - first.start).max(0.1);
         let length = available.min(seconds as f64);
@@ -1365,15 +1359,41 @@ impl Core {
                 return Ok(info);
             }
             "replay" => {
+                let _saving = self
+                    .replay_save
+                    .try_lock()
+                    .context("A replay is already being saved.")?;
+                ensure!(
+                    !self.closing.load(Ordering::Acquire),
+                    "ZP control is closing."
+                );
                 let rec = lock.as_mut().context("Start instant replay first.")?;
+                let press = rec.clock.elapsed().as_millis() as u64;
                 let seconds = replay_request_seconds(v, &rec.config)?;
                 let upload_to = {
                     let state = self.data.lock();
                     (state.settings["autoUpload"] == true).then(|| state.last_scope.clone())
                 };
-                let file = rec.replay_seconds(&self.tools, &self.clips, seconds)?;
                 let game = rec.config.game.clone();
-                drop(lock);
+                let file = if let Some(buffer) = &rec.buffer {
+                    let snapshot = buffer.at_press(
+                        seconds.unwrap_or(rec.config.seconds),
+                        rec.config.fps,
+                        seconds.is_some(),
+                        press,
+                    )?;
+                    let labels = audio_labels(&rec.config);
+                    let out = rec.output(&self.clips, true);
+                    // This command already runs on a worker. Release capture for
+                    // status, stop and game exit before starting the remux.
+                    drop(lock);
+                    save_snapshot(&self.tools, &out, &snapshot, &labels)?;
+                    out
+                } else {
+                    let out = rec.replay_from_disk(&self.tools, &self.clips, seconds)?;
+                    drop(lock);
+                    out
+                };
                 self.finish_replay(&file, &game, upload_to)?;
                 return Ok(json!(file));
             }

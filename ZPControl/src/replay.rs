@@ -7,7 +7,10 @@ use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
-    sync::Arc,
+    sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -69,6 +72,9 @@ struct Window {
     keep_ms: u64,
     last_video: Option<(u64, Instant)>,
     failure: Option<String>,
+    // While an export is streaming, forward just the encoded packets that
+    // were in flight at the keypress. The capture thread never waits for I/O.
+    tail: Option<(u64, SyncSender<Arc<Chunk>>)>,
 }
 
 impl Window {
@@ -81,6 +87,7 @@ impl Window {
             keep_ms: u64::from(seconds) * 1000 + 2250,
             last_video: None,
             failure: None,
+            tail: None,
         }
     }
 
@@ -102,7 +109,15 @@ impl Window {
             .last_video
             .map_or(0, |(t, _)| t.saturating_sub(self.keep_ms));
         self.bytes += packet.bytes.len();
-        self.chunks.push_back(Arc::new(packet));
+        let packet = Arc::new(packet);
+        if let Some((through, sender)) = self.tail.take() {
+            if sender.try_send(packet.clone()).is_ok()
+                && packet.video_ms.is_none_or(|t| t < through)
+            {
+                self.tail = Some((through, sender));
+            }
+        }
+        self.chunks.push_back(packet);
         while let Some(front) = self.chunks.front() {
             if self.bytes <= self.limit
                 && self.chunks.len() <= MAX_CHUNKS
@@ -119,7 +134,18 @@ impl Window {
         Ok(())
     }
 
-    fn snapshot(&self, seconds: u32, fps: u32, strict: bool) -> Result<Snapshot> {
+    #[cfg(test)]
+    fn snapshot(&mut self, seconds: u32, fps: u32, strict: bool) -> Result<Snapshot> {
+        self.freeze(seconds, fps, strict, None)
+    }
+
+    fn freeze(
+        &mut self,
+        seconds: u32,
+        fps: u32,
+        strict: bool,
+        press_ms: Option<u64>,
+    ) -> Result<Snapshot> {
         if let Some(err) = &self.failure {
             bail!("{err}");
         }
@@ -133,7 +159,12 @@ impl Window {
         // Round the absolute boundary once. Adding a rounded frame interval
         // to an already rounded 60 Hz PTS can hide the first frame by 1 ms.
         let fps = u64::from(fps);
-        let end = (((last * fps + 500) / 1000 + 1) * 1000 + fps / 2) / fps;
+        let current_frame = (last * fps + 500) / 1000;
+        let target_frame = press_ms.map_or(current_frame, |t| {
+            (t.min(last + 500) * fps / 1000).max(current_frame)
+        });
+        let through = (target_frame * 1000 + fps / 2) / fps;
+        let end = ((target_frame + 1) * 1000 + fps / 2) / fps;
         let duration = u64::from(seconds) * 1000;
         ensure!(
             !strict || end + 1 >= duration,
@@ -150,7 +181,20 @@ impl Window {
         while first > 0 && self.chunks[first - 1].video_ms.is_none() {
             first -= 1;
         }
+        let tail = if target_frame > current_frame {
+            // At 120 Hz with two AAC tracks half a second fits in 128
+            // packets. This remains bounded if the child stalls or exits.
+            let (send, receive) = mpsc::sync_channel(128);
+            self.tail = Some((through, send));
+            Some((
+                Instant::now() + Duration::from_millis(650),
+                Mutex::new(receive),
+            ))
+        } else {
+            None
+        };
         Ok(Snapshot {
+            tail,
             header: self.header.clone(),
             chunks: self.chunks.range(first..).cloned().collect(),
             start_ms: start,
@@ -164,6 +208,7 @@ impl Window {
 pub struct Snapshot {
     header: Vec<u8>,
     chunks: Vec<Arc<Chunk>>,
+    tail: Option<(Instant, Mutex<Receiver<Arc<Chunk>>>)>,
     pub start_ms: u64,
     pub duration_ms: u64,
 }
@@ -173,6 +218,14 @@ impl Snapshot {
         pipe.write_all(&self.header)?;
         for chunk in &self.chunks {
             pipe.write_all(&chunk.bytes)?;
+        }
+        if let Some((deadline, receive)) = &self.tail {
+            let channel = receive.lock();
+            while let Ok(chunk) =
+                channel.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                pipe.write_all(&chunk.bytes)?;
+            }
         }
         Ok(())
     }
@@ -199,7 +252,9 @@ impl Buffer {
             .name("replay".into())
             .spawn(move || {
                 let mut input = BufReader::with_capacity(64 * 1024, stream);
-                if let Err(e) = read_stream(&mut input, &reader) {
+                let result = read_stream(&mut input, &reader);
+                reader.lock().tail = None;
+                if let Err(e) = result {
                     reader.lock().failure = Some(format!("Couldn't read the replay buffer. {e}"));
                 }
             })?;
@@ -214,6 +269,17 @@ impl Buffer {
         Ok(w.last_video.is_some())
     }
 
+    pub fn at_press(
+        &self,
+        seconds: u32,
+        fps: u32,
+        strict: bool,
+        press_ms: u64,
+    ) -> Result<Snapshot> {
+        self.0.lock().freeze(seconds, fps, strict, Some(press_ms))
+    }
+
+    #[cfg(test)]
     pub fn snapshot(&self, seconds: u32, fps: u32, strict: bool) -> Result<Snapshot> {
         self.0.lock().snapshot(seconds, fps, strict)
     }
@@ -430,6 +496,25 @@ mod tests {
         assert_eq!(w.chunks.len(), 1);
         assert_eq!(w.chunks[0].video_ms, Some(4000));
         assert!(w.chunks[0].key);
+        Ok(())
+    }
+
+    #[test]
+    fn forwards_only_frames_through_the_press_even_if_export_is_slow() -> Result<()> {
+        let mut w = Window::new(1, MIB);
+        for t in (0..1900).step_by(10) {
+            w.push(frame(t))?;
+        }
+        let snap = w.freeze(1, 100, true, Some(2059))?;
+        assert_eq!((snap.start_ms, snap.duration_ms), (1060, 1000));
+        for t in (1900..10000).step_by(10) {
+            w.push(frame(t))?;
+        }
+        assert!(w.tail.is_none());
+        let mut result = Vec::new();
+        snap.write_to(&mut result)?;
+        assert_eq!(result.len(), 206 * 8);
+        assert!(result.ends_with(&2050u64.to_le_bytes()));
         Ok(())
     }
 

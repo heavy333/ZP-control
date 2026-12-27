@@ -1158,7 +1158,7 @@ pub fn start() -> Result<()> {
                 }
                 let close_to_tray = core.data.lock().settings["tray"] == true;
                 let capturing = core.capture.lock().is_some();
-                if close_to_tray || capturing || !core.workers.lock().is_empty(){
+                if close_to_tray || capturing || core.replay_save.is_locked() || !core.workers.lock().is_empty(){
                     deliver(&view,"hidden",&Value::Null);window.set_visible(false);let _=view.set_visible(false);let _=view.set_memory_usage_level(MemoryUsageLevel::Low);
                     if !tray_tip{core.notify("ZP control is still running","Use the tray menu to reopen or quit.");tray_tip=true;}
                 }else{(core.event)("action",json!("quit"))}
@@ -1263,6 +1263,9 @@ pub fn start() -> Result<()> {
                                 (app.event)("shutdownError",json!(format!("Could not finish saving. {e:#}")));return
                             }
                         }
+                        // An in-flight replay owns its packets even after capture stops.
+                        // Let the save finish before flushing state and exiting.
+                        let _saved = app.replay_save.lock();
                         for _ in 0..20{if app.workers.lock().is_empty(){break}thread::sleep(Duration::from_millis(100));}
                         match app.save(){
                             Ok(())=>(app.event)("exit",Value::Null),
