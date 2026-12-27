@@ -37,6 +37,10 @@ if ($check.ExitCode) { throw 'Signature or installer verification failed' }
 
 The project signature protects automatic updates. Windows publisher signing is a separate step. A fork needs its own release key and repository URL before distributing an installer. Replacing the public key without a transition release prevents existing installations from accepting the new signatures.
 
+## Changelog
+
+Start the release notes with a **Changelog** heading and link the previous tag. Describe the changes since that version, credit contributors and link the relevant commits or issues. Group related changes when there are several. Include a separate upgrade note only if people need to do something. Keep routine setup instructions in [Getting started](Getting-started.md).
+
 ## Publish
 
 Tag the tested commit as `v<version>`. Prepare a draft GitHub release with the installer, portable ZIP, `update.json`, corresponding FFmpeg source archive and `SHA256SUMS.txt`. Verify all draft assets and publish it as the latest stable release. Keep published files immutable. Use a newer version to distribute a correction.

@@ -23,6 +23,7 @@ ZP control is a Windows app for recording gameplay and sharing clips through you
 ### Core features
 
 - Start instant replay when a supported game opens. Set separate shortcuts for 15, 30 and 60 second clips.
+- Buffer instant replay in [RAM](wiki/Performance.md) with automatic fallback to disk.
 - Record a game window or an entire display. Choose your microphone and audio output.
 - Turn bookmarks into highlights without cutting up the full recording.
 - Trim a clip, scrub through each waveform and adjust the volume of each track.

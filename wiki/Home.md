@@ -6,6 +6,7 @@
 | --- | --- |
 | [Getting started](Getting-started.md) | Install the app, check recording settings and save your first replay |
 | [Capture](Capture.md) | Game detection, recording, devices and shortcuts |
+| [Replay performance](Performance.md) | GPU capture, memory limits, disk fallback and test results |
 | [Editing](Editing.md) | Trimming, audio levels, bookmarks and highlights |
 | [Sharing](Sharing.md) | Zipline accounts, queued uploads and local cleanup |
 | [Troubleshooting](Troubleshooting.md) | Missing audio, capture problems and failed transfers |

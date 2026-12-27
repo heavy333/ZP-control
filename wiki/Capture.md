@@ -18,6 +18,12 @@ When several games are open, focus the one you want. If a single recognized game
 
 To remap a shortcut, open **Settings > Shortcuts**, select the action and press the keys or mouse side button. Escape cancels. Backspace or Delete clears the binding. Save your changes. A game can still receive a mouse side button you use for clipping.
 
+## Where the replay is kept
+
+While replay is running, expand **Advanced settings**. **Replay buffer** shows how many seconds ZP control keeps and whether it uses RAM or disk. **Frame conversion** shows whether the GPU or CPU prepares frames for the encoder. See [performance and memory use](Performance.md) for measurements and fallback conditions.
+
+A saved replay can include up to about two seconds before the start of playback. The player normally skips those frames, but they can still be recovered from the file. For sensitive footage, turn off automatic uploads in **Settings > Sharing** before you save a replay. [Trim the clip](Editing.md) and check **Advanced settings > Always re-encode video** before sharing it.
+
 ## Picture and sound
 
 - **Game only** captures the game window. In-game chat can be audible.

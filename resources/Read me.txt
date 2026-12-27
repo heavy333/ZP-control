@@ -1,4 +1,4 @@
-ZP control 0.1.2
+ZP control 0.2.0
 Windows 10 and 11, x64
 
 Setup installs ZP control for your Windows account. The installed edition checks
@@ -28,10 +28,10 @@ For an offline check, run this in PowerShell from the app folder.
 & '.\ZP control.exe' --self-check
 
 Guide: https://github.com/heavy333/ZP-control/tree/main/wiki
-Source: https://github.com/heavy333/ZP-control/tree/v0.1.2
+Source: https://github.com/heavy333/ZP-control/tree/v0.2.0
 
 ZP control is distributed under the MIT license. See LICENSE.txt and licenses.
 The separate FFmpeg and FFprobe programs come from Gyan's FFmpeg 9.1 essentials
 build. See media/LICENSE and media/README.txt for their license, build settings
 and component versions. The matching FFmpeg source archive is available at
-https://github.com/heavy333/ZP-control/releases/download/v0.1.2/FFmpeg-9.1-source.tar.gz
+https://github.com/heavy333/ZP-control/releases/download/v0.2.0/FFmpeg-9.1-source.tar.gz
