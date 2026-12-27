@@ -12,9 +12,9 @@ From PowerShell in the extracted folder, run the offline check.
 
 Read `%LOCALAPPDATA%\Zipline Desktop\Self-check.txt`. This check creates a sample clip, tests the media tools and generates a thumbnail. It skips your screen, microphone, app window and Zipline server.
 
-## An update is waiting
+## An update did not install
 
-Check **Settings > Windows > About**. On the installed edition, choose **Quit** in the tray once your recording or transfer finishes. Reopen the app from Start. If GitHub is unavailable or verification fails, the current installation stays in place. The app retries on its next launch. You can also download the installer manually from [Releases](https://github.com/heavy333/ZP-control/releases/latest).
+Check **Settings > Windows > About**. Make sure **Automatic updates** is on. The installed edition checks once per fresh launch. To run a new check, finish any recording or transfer, quit from the tray and reopen ZP control from Start. If GitHub is unavailable or verification fails, the current installation stays in place. The app retries on its next launch. You can also download the installer manually from [Releases](https://github.com/heavy333/ZP-control/releases/latest).
 
 The portable edition needs a new ZIP for each update. [Choose a download](Getting-started.md#choose-a-download).
 

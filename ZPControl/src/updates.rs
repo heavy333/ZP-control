@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{blocking::Client, redirect::Policy, Url};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,7 +16,10 @@ use std::{
     },
     path::Path,
     process::Command,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -63,7 +66,7 @@ impl Manifest {
         &self,
         mut input: impl Read,
         mut output: impl Write,
-        active: impl Fn() -> bool,
+        mut active: impl FnMut(u64) -> bool,
     ) -> Result<()> {
         let mut bytes = 0;
         let mut hash = Sha256::new();
@@ -73,9 +76,9 @@ impl Manifest {
             if count == 0 {
                 break;
             }
-            ensure!(active(), "Update paused");
             bytes += count as u64;
             ensure!(bytes <= self.size, "Oversized installer");
+            ensure!(active(bytes), "Update canceled");
             hash.update(&block[..count]);
             output.write_all(&block[..count])?;
         }
@@ -123,7 +126,7 @@ impl Manifest {
     fn verified_file(&self, path: &Path) -> Result<File> {
         let mut file = OpenOptions::new().read(true).share_mode(1).open(path)?;
         ensure!(file.metadata()?.len() == self.size, "Wrong installer size");
-        self.copy_verified(&mut file, std::io::sink(), || true)?;
+        self.copy_verified(&mut file, std::io::sink(), |_| true)?;
         Ok(file)
     }
 }
@@ -163,7 +166,7 @@ fn client() -> Result<Client> {
     Ok(Client::builder()
         .user_agent(concat!("ZP-control/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(600))
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() < 5 && trusted(attempt.url()) {
@@ -241,46 +244,55 @@ fn download(
     manifest: &Manifest,
     input: impl Read,
     path: &Path,
-    active: impl Fn() -> bool,
+    active: impl FnMut(u64) -> bool,
 ) -> Result<()> {
     publish_file(path, |file| manifest.copy_verified(input, file, active))
 }
 
-fn check(core: &Core, dir: &Path) -> Result<String> {
+fn check(core: &Core, dir: &Path, canceled: &AtomicBool) -> Result<bool> {
+    let active = || {
+        !canceled.load(Ordering::Acquire) && !core.closing.load(Ordering::Acquire) && enabled(core)
+    };
+    ensure!(active(), "Update canceled");
     let client = client()?;
     let response = client
         .get(format!("{RELEASES}/latest/download/update.json"))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(5))
         .send()?
         .error_for_status()?;
     let (manifest, receipt) = read_manifest(response)?;
+    ensure!(active(), "Update canceled");
     if !manifest.newer(CURRENT)? {
         clean(dir);
-        return Ok("You have the latest version.".to_string());
+        return Ok(false);
     }
-    let active = || !core.closing.load(Ordering::Acquire) && enabled(core);
-    ensure!(active(), "Update paused");
     let setup = dir.join("ZP-control-Setup.exe");
     fs::create_dir_all(dir)?;
     if manifest.verified_file(&setup).is_err() {
-        (core.event)(
-            "updateStatus",
-            json!(format!("Downloading {}…", manifest.version)),
-        );
+        let mut last = None;
+        let mut progress = |written: u64| {
+            if !active() {
+                return false;
+            }
+            let percent = written * 100 / manifest.size;
+            if last != Some(percent) {
+                last = Some(percent);
+                (core.event)(
+                    "startupProgress",
+                    json!({"phase":"download","version":manifest.version,"percent":percent}),
+                );
+            }
+            true
+        };
+        ensure!(progress(0), "Update canceled");
         let response = client.get(manifest.url()).send()?.error_for_status()?;
-        download(&manifest, response, &setup, active)?;
+        download(&manifest, response, &setup, progress)?;
     }
+    ensure!(active(), "Update canceled");
     publish_file(&dir.join("update.json"), |file| {
         Ok(file.write_all(&receipt)?)
     })?;
-    Ok(ready_message(&manifest))
-}
-
-fn ready_message(m: &Manifest) -> String {
-    format!(
-        "Version {} is ready. Quit ZP control from the tray to install it.",
-        m.version
-    )
+    Ok(true)
 }
 
 fn pending(dir: &Path) -> Result<Manifest> {
@@ -300,76 +312,113 @@ fn clean(dir: &Path) {
     }
 }
 
-pub fn start(core: Arc<Core>, exe: &Path) {
-    if !registered(exe) {
-        (core.event)(
-            "updateStatus",
-            json!("Run ZP control from its installation folder to receive updates."),
-        );
-        return;
-    }
-    // Called only for the first successful model reply of this process.
-    // Reopening the window from the tray reuses the result.
-    thread::spawn(move || {
-        let dir = core.home.join("updates");
-        if !enabled(&core) {
-            clean(&dir);
-            return;
-        }
-        if pending(&dir).is_err() {
-            clean(&dir);
-        }
-        if core.closing.load(Ordering::Acquire) {
-            return;
-        }
-        (core.event)("updateStatus", json!("Checking for updates…"));
-        let status = check(&core, &dir).unwrap_or_else(|_| {
-            if let Ok(m) = pending(&dir) {
-                if m.verified_file(&dir.join("ZP-control-Setup.exe")).is_ok() {
-                    return ready_message(&m);
-                }
-            }
-            "Couldn’t verify an update. ZP control will try again on the next launch.".into()
-        });
-        if !enabled(&core) {
-            clean(&dir);
-        } else {
-            (core.event)("updateStatus", json!(status));
-        }
-    });
-}
-
 fn can_apply(core: &Core) -> bool {
-    core.closing.load(Ordering::Acquire)
+    !core.closing.load(Ordering::Acquire)
         && enabled(core)
         && core.capture.lock().is_none()
         && core.workers.lock().is_empty()
 }
 
-// Called only after a normal Quit has saved the library and stopped any recording.
-// A failed or interrupted download leaves the existing installation untouched.
-pub fn on_quit(core: &Core, exe: &Path) -> Result<()> {
-    let dir = core.home.join("updates");
-    if !can_apply(core) || !registered(exe) || !dir.join("update.json").is_file() {
-        return Ok(());
+// Only the first model reply of a fresh process can open this gate. Tray restores,
+// page refreshes and settings saves always use the running copy.
+#[derive(Default)]
+pub struct Startup {
+    checked: bool,
+    waiting: Option<Value>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl Startup {
+    pub fn begin(&mut self, core: &Arc<Core>, exe: &Path, reply: &Value) -> bool {
+        if self.checked {
+            return self.waiting.is_some();
+        }
+        self.checked = true;
+        if !registered(exe) {
+            (core.event)(
+                "updateStatus",
+                json!("Run ZP control from its installation folder to receive updates."),
+            );
+            return false;
+        }
+        let dir = core.home.join("updates");
+        if !enabled(core) {
+            clean(&dir);
+            return false;
+        }
+        self.waiting = Some(reply.clone());
+        let core = core.clone();
+        let canceled = self.canceled.clone();
+        (core.event)("startupProgress", json!({"phase":"check"}));
+        thread::spawn(move || {
+            if pending(&dir).is_err() {
+                clean(&dir);
+            }
+            let result = check(&core, &dir, &canceled);
+            if canceled.load(Ordering::Acquire) {
+                return;
+            }
+            let message = match result {
+                Ok(true) => {
+                    (core.event)("startupProgress", json!({"phase":"install"}));
+                    json!({"install":true})
+                }
+                Ok(false) => json!({"status":"You have the latest version."}),
+                Err(_) => {
+                    json!({"status":"Couldn’t verify an update. ZP control will try again on the next launch."})
+                }
+            };
+            (core.event)("startupFinished", message);
+        });
+        true
     }
+
+    // Only the native check can request installation. Skip always opens the current
+    // version immediately, even when the network worker is blocked on a slow server.
+    pub fn finish(&mut self, core: &Core, exe: &Path, result: &Value) -> bool {
+        let Some(reply) = self.waiting.take() else {
+            return false;
+        };
+        self.canceled.store(true, Ordering::Release);
+        let status = if result["install"] == true {
+            if install(core, exe).is_ok() {
+                return true;
+            }
+            "Couldn’t start the update. ZP control will try again on the next launch."
+        } else {
+            result["status"]
+                .as_str()
+                .unwrap_or("Update skipped. ZP control will check on the next launch.")
+        };
+        (core.event)("updateStatus", json!(status));
+        (core.event)("reply", reply);
+        false
+    }
+}
+
+fn install(core: &Core, exe: &Path) -> Result<()> {
+    ensure!(
+        registered(exe) && can_apply(core),
+        "Installation is busy or unavailable"
+    );
+    let dir = core.home.join("updates");
     let manifest = pending(&dir)?;
     let path = dir.join("ZP-control-Setup.exe");
     let _verified = manifest.verified_file(&path)?;
-    if can_apply(core) {
-        Command::new(&path)
-            .current_dir(exe)
-            .args([
-                "/SP-",
-                "/VERYSILENT",
-                "/SUPPRESSMSGBOXES",
-                "/NORESTART",
-                "/NOCLOSEAPPLICATIONS",
-                "/NORESTARTAPPLICATIONS",
-                "/ZPCUPDATE=1",
-            ])
-            .spawn()?;
-    }
+    ensure!(can_apply(core), "Startup canceled");
+    Command::new(&path)
+        .current_dir(exe)
+        .args([
+            "/SP-",
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/NOCLOSEAPPLICATIONS",
+            "/NORESTARTAPPLICATIONS",
+            "/ZPCUPDATE=1",
+            "/ZPCRESTART=1",
+        ])
+        .spawn()?;
     Ok(())
 }
 
@@ -459,12 +508,12 @@ mod tests {
             &[0u8; BYTES.len()][..],
             &[0u8; BYTES.len() + 1][..],
         ] {
-            assert!(download(&m, bytes, &path, || true).is_err());
+            assert!(download(&m, bytes, &path, |_| true).is_err());
             assert_eq!(fs::read(&path)?, b"old");
             assert!(!path.with_extension("part").exists());
         }
-        assert!(download(&m, BYTES, &path, || false).is_err());
-        download(&m, BYTES, &path, || true)?;
+        assert!(download(&m, BYTES, &path, |_| false).is_err());
+        download(&m, BYTES, &path, |_| true)?;
         assert_eq!(fs::read(&path)?, BYTES);
         let held = m.verified_file(&path)?;
         assert!(OpenOptions::new().write(true).open(&path).is_err());
@@ -495,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn installation_requires_a_clean_exit_and_enabled_preference() -> Result<()> {
+    fn installation_requires_an_idle_startup_and_enabled_preference() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let core = Core::new(
             dir.path().join("data"),
@@ -503,9 +552,10 @@ mod tests {
             crate::media::Tools::from_dir(Path::new("")),
             Arc::new(|_, _| {}),
         )?;
-        assert!(!can_apply(&core));
-        core.closing.store(true, Ordering::Release);
         assert!(can_apply(&core));
+        core.closing.store(true, Ordering::Release);
+        assert!(!can_apply(&core));
+        core.closing.store(false, Ordering::Release);
         core.workers.lock().insert(
             "test".into(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -514,6 +564,59 @@ mod tests {
         core.workers.lock().clear();
         core.data.lock().settings["autoUpdate"] = json!(false);
         assert!(!can_apply(&core));
+        Ok(())
+    }
+
+    #[test]
+    fn skipping_launch_releases_the_library_only_once_and_ignores_late_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let core = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            crate::media::Tools::from_dir(Path::new("")),
+            Arc::new(move |topic, value| log.lock().push((topic.to_string(), value))),
+        )?;
+        let reply = json!({"id":1, "data":{"library":[]}});
+        let mut startup = Startup {
+            checked: true,
+            waiting: Some(reply.clone()),
+            ..Default::default()
+        };
+        assert!(startup.begin(&core, dir.path(), &reply));
+        assert!(!startup.finish(&core, dir.path(), &Value::Null));
+        assert!(startup.canceled.load(Ordering::Acquire));
+        assert!(!startup.finish(&core, dir.path(), &json!({"install":true})));
+        assert!(!startup.begin(&core, dir.path(), &reply));
+        let sent = sent.lock();
+        assert_eq!(sent.iter().filter(|(k, _)| k == "reply").count(), 1);
+        assert_eq!(sent.last().unwrap().1, reply);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_or_disabled_check_never_opens_a_connection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            crate::media::Tools::from_dir(Path::new("")),
+            Arc::new(|_, _| {}),
+        )?;
+        assert_eq!(
+            check(&core, dir.path(), &AtomicBool::new(true))
+                .unwrap_err()
+                .to_string(),
+            "Update canceled"
+        );
+        core.data.lock().settings["autoUpdate"] = json!(false);
+        assert_eq!(
+            check(&core, dir.path(), &AtomicBool::new(false))
+                .unwrap_err()
+                .to_string(),
+            "Update canceled"
+        );
         Ok(())
     }
 }

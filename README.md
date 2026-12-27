@@ -33,7 +33,7 @@ ZP control is a Windows app for recording gameplay and sharing clips through you
 
 | Windows x64 | How to run it | Updates |
 | --- | --- | --- |
-| [Installer](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Setup.exe) | Run Setup and open ZP control from Start. | Automatic when you quit. Turn them off in **Settings > Windows**. |
+| [Installer](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Setup.exe) | Run Setup and open ZP control from Start. | Checks at launch, installs verified updates immediately and restarts the app. |
 | [Portable ZIP](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip) | Extract the whole folder and open `ZP control.exe`. | Manual. Download a new ZIP when you want to update. |
 
 1. Choose one download. If you're switching editions, quit the running copy from the tray first.

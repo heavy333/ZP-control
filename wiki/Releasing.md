@@ -24,7 +24,7 @@ ZP-control/windows-x64/setup
 <lowercase SHA-256 of the entire installer>
 ```
 
-The manifest contains `version`, `size`, `sha256` and a base64 Ed25519 `signature`. The installed edition checks it against the public key in [updates.rs](../ZPControl/src/updates.rs). It constructs the download path from the signed version and the fixed repository. It only installs newer stable versions and checks the downloaded bytes again on quit.
+The manifest contains `version`, `size`, `sha256` and a base64 Ed25519 `signature`. The installed edition checks it against the public key in [updates.rs](../ZPControl/src/updates.rs). It constructs the download path from the signed version and the fixed repository. It only installs newer stable versions and checks the downloaded bytes again just before starting Setup. Setup restarts the installed app on success.
 
 Copy the manifest back. Verify the pair using a trusted build of the installed edition on Windows. This offline command only reads the two files. It returns exit code 0 on success.
 

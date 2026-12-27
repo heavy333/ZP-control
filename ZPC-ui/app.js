@@ -3634,7 +3634,7 @@ function settings() {
         "About",
         `<div class="aboutRow"><img alt="" src="/mark.svg" width="38"><div><h3>ZP control · ${esc(S.version)}</h3><p>${S.installedBuild ? "Installed" : "Portable"} · Windows x64</p></div></div>
         ${S.installedBuild
-          ? `<div class="settingsRows">${check("autoUpdate", st.autoUpdate !== false, "Automatic updates", "Check GitHub at startup. Download signed updates and install them when you quit.")}</div>
+          ? `<div class="settingsRows">${check("autoUpdate", st.autoUpdate !== false, "Automatic updates", "Check GitHub at startup. Install signed updates immediately and restart ZP control.")}</div>
             <p class="help" id="updateStatus" role="status">${st.autoUpdate === false ? "Automatic updates are off." : esc(updateStatus || "Waiting to check for updates…")}</p>`
           : `<p class="help">To update, quit ZP control and extract the latest portable ZIP from GitHub.</p>`}`,
       );
@@ -5001,8 +5001,41 @@ function refreshCloudAfterUpload() {
   if (dialog.open) dialog.addEventListener("close", refreshCloudAfterModal, { once: true });
   else go(loadCloud);
 }
+function startupProgress({ phase, version, percent }) {
+  if (S) return;
+  let panel = $("#startupUpdate");
+  if (!panel) {
+    panel = document.createElement("dialog");
+    panel.id = "startupUpdate";
+    panel.setAttribute("aria-labelledby", "startupTitle");
+    panel.innerHTML = `
+      <img src="/mark.svg" width="60" height="60" alt="">
+      <h2 id="startupTitle" tabindex="-1" autofocus>ZP control</h2>
+      <p role="status"></p>
+      <progress max="100" aria-label="Update progress"></progress>
+      <button type="button" class="ghost">Open current version</button>`;
+    panel.oncancel = (e) => e.preventDefault();
+    panel.querySelector("button").onclick = () => {
+      window.ipc.postMessage(JSON.stringify({ id: 0, op: "skipUpdate" }));
+    };
+    document.body.append(panel);
+    panel.showModal();
+  }
+  const meter = panel.querySelector("progress");
+  const label = panel.querySelector("p");
+  const skip = panel.querySelector("button");
+  skip.hidden = phase === "install";
+  if (phase === "download") {
+    meter.value = percent;
+    label.textContent = `Downloading ${version} · ${percent}%`;
+  } else {
+    meter.removeAttribute("value");
+    label.textContent = phase === "install" ? "Installing update and restarting…" : "Checking for updates…";
+  }
+}
 let updateStatus = "";
 function receive(kind, v) {
+  if (kind === "startupProgress") return startupProgress(v);
   if (kind === "updateStatus") {
     updateStatus = v;
     const label = $("#updateStatus");
@@ -5310,7 +5343,7 @@ function endHover() {
 for (const el of $$("i[data-icon]")) el.outerHTML = icon(el.dataset.icon);
 async function boot() {
   const idle = setTimeout(() => {
-    if (!S)
+    if (!S && !$("#startupUpdate"))
       $("#page").innerHTML = empty(
         "circle-alert",
         "Couldn’t load your library",
@@ -5319,6 +5352,7 @@ async function boot() {
   }, 12000);
   try {
     S = await call("model");
+    $("#startupUpdate")?.remove();
     capture = S.capture;
     tab = homeTab();
     renderShell();

@@ -15,7 +15,10 @@ use std::{
     io::{Cursor, Write},
     path::{Path, PathBuf},
     ptr,
-    sync::{atomic::Ordering, Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -782,7 +785,12 @@ fn web_request(
     Ok(b.header("Content-Length", body.len())
         .body(if req.method() == "HEAD" { vec![] } else { body })?)
 }
-fn webview(window: &Window, context: &mut WebContext, core: Arc<Core>) -> Result<WebView> {
+fn webview(
+    window: &Window,
+    context: &mut WebContext,
+    core: Arc<Core>,
+    started: Arc<AtomicBool>,
+) -> Result<WebView> {
     let files = core.clone();
     let events = core.clone();
     let view=WebViewBuilder::new_with_web_context(context)
@@ -804,6 +812,10 @@ fn webview(window: &Window, context: &mut WebContext, core: Arc<Core>) -> Result
                 DragDropEvent::Leave=>(events.event)("drag",json!(false)),
                 DragDropEvent::Drop{paths,..}=>{
                     (events.event)("drag",json!(false));
+                    if !started.load(Ordering::Acquire) {
+                        let _ = incoming(&events.home, paths);
+                        return true;
+                    }
                     let app=events.clone();
                     thread::spawn(move||pick(&app,paths));
                 }
@@ -816,6 +828,11 @@ fn webview(window: &Window, context: &mut WebContext, core: Arc<Core>) -> Result
             let Ok(msg)=serde_json::from_str::<Value>(request.body())else{return};
             let Some(id)=msg["id"].as_u64()else{return};
             let Some(op)=msg["op"].as_str().map(str::to_string)else{return};
+            #[cfg(feature = "installed")]
+            if op=="skipUpdate" {
+                (core.event)("skipUpdate", Value::Null);
+                return;
+            }
             // Preserve focus/blur ordering. Only the event loop owns the hotkey manager.
             if op=="shortcutCapture" {
                 (core.event)("shortcutCapture",json!({"id":id,"active":msg["value"]["active"]==true}));
@@ -1014,6 +1031,14 @@ pub fn start() -> Result<()> {
     }
     #[cfg(feature = "installed")]
     let running_guard = crate::updates::running_guard()?;
+    // A verified update restarts the process. Preserve the initial Explorer request.
+    #[cfg(feature = "installed")]
+    let files = if !files.is_empty() {
+        incoming(&home, files)?;
+        Vec::<PathBuf>::new()
+    } else {
+        files
+    };
     let mut context = WebContext::new(Some(home.join("WebView2")));
     let event_loop = EventLoopBuilder::<(String, Value)>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1034,12 +1059,12 @@ pub fn start() -> Result<()> {
         .with_inner_size(LogicalSize::new(1360., 850.))
         .build(&event_loop)
         .map_err(|e| anyhow!("Could not open a window. {e}"))?;
-    let view = webview(&window, &mut context, core.clone())?;
+    let started = Arc::new(AtomicBool::new(false));
+    let view = webview(&window, &mut context, core.clone(), started.clone())?;
     let manager = GlobalHotKeyManager::new().map_err(|e| anyhow!("{e}"))?;
     let mut hud = Hud::new();
     let mut buttons = Buttons::new();
     let mut keys = Vec::new();
-    register(&core, &manager, &mut keys, &mut buttons);
     let hp = events.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state == HotKeyState::Pressed {
@@ -1098,12 +1123,13 @@ pub fn start() -> Result<()> {
             events("show", Value::Null)
         }
     }));
-    core.start_background();
+    #[cfg(feature = "installed")]
+    let mut startup = crate::updates::Startup::default();
     let mut ready = false;
     let mut files = Some(files);
     let mut tray_tip = false;
     let mut shortcut_deadline: Option<Instant> = None;
-    let mut side_button_deadline=Instant::now()+Duration::from_millis(10);
+    let mut side_button_deadline = Instant::now() + Duration::from_millis(10);
     let mut replay_monitor = None;
     event_loop.run(move|event,_,control|{
         let _keep=(&file,&context);
@@ -1125,6 +1151,11 @@ pub fn start() -> Result<()> {
         };
         match event{
             Event::WindowEvent{event:WindowEvent::CloseRequested,..}=>{
+                if !ready {
+                    core.closing.store(true,Ordering::Release);
+                    *control=ControlFlow::Exit;
+                    return;
+                }
                 let close_to_tray = core.data.lock().settings["tray"] == true;
                 let capturing = core.capture.lock().is_some();
                 if close_to_tray || capturing || !core.workers.lock().is_empty(){
@@ -1133,14 +1164,38 @@ pub fn start() -> Result<()> {
                 }else{(core.event)("action",json!("quit"))}
             }
             Event::UserEvent((topic,value))=>match topic.as_str(){
+                #[cfg(feature = "installed")]
+                "startupFinished"|"skipUpdate"=>{
+                    if !ready && startup.finish(&core, &exe, &value) {
+                        core.closing.store(true, Ordering::Release);
+                        *control=ControlFlow::Exit;
+                    }
+                }
+                "startupProgress" if ready=>{}
+                "action" if !ready=>{
+                    if value=="quit"{
+                        core.closing.store(true,Ordering::Release);
+                        *control=ControlFlow::Exit;
+                    }else{show(&window,&view)}
+                }
                 "reply"=>{
-                    deliver(&view,"reply",&value);
-                    if !ready&&value["data"]["library"].is_array(){
-                        #[cfg(feature = "installed")]
-                        crate::updates::start(core.clone(), &exe);
-                        ready=true;poll_inbox(&core);replay_monitor=Some(poll_replay_offers(&core));
+                    let initial = !ready && value["data"]["library"].is_array();
+                    #[cfg(feature = "installed")]
+                    if initial && startup.begin(&core, &exe, &value) {return}
+                    if initial {
+                        let mut model=value;
+                        ready=true;
+                        started.store(true,Ordering::Release);
+                        register(&core,&manager,&mut keys,&mut buttons);
+                        model["data"]["hotkeyError"]=json!(*core.key_error.lock());
+                        deliver(&view,"reply",&model);
+                        core.start_background();
+                        poll_inbox(&core);
+                        replay_monitor=Some(poll_replay_offers(&core));
                         if let Some(paths)=files.take().filter(|v|!v.is_empty()){let app=core.clone();thread::spawn(move||pick(&app,paths));}
                         if !core.tools.ff.exists()||!core.tools.probe.exists(){core.note("The media folder is missing. Run Setup again or extract the complete ZIP.");}
+                    } else {
+                        deliver(&view,"reply",&value);
                     }
                 }
                 "shortcutCapture"=>{
@@ -1221,8 +1276,6 @@ pub fn start() -> Result<()> {
                     core.closing.store(false,Ordering::Release);
                 }
                 "exit"=>{
-                    #[cfg(feature = "installed")]
-                    let _ = crate::updates::on_quit(&core, &exe);
                     *control=ControlFlow::Exit;
                 }
                 "action"=>{

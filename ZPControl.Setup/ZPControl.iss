@@ -42,7 +42,7 @@ Compression=lzma2/fast
 SolidCompression=yes
 
 [Messages]
-WelcomeLabel2=Setup will install [name/ver] for this Windows account.%n%nZP control checks GitHub for signed updates and applies them when you quit. You can turn this off in Settings > Windows.%n%nBefore recording, check your microphone and sharing settings.
+WelcomeLabel2=Setup will install [name/ver] for this Windows account.%n%nZP control checks GitHub at startup. When a signed update is available, the app installs it and restarts automatically. You can turn this off in Settings > Windows.%n%nBefore recording, check your microphone and sharing settings.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -73,6 +73,7 @@ Name: "{userdesktop}\ZP control"; Filename: "{app}\ZP control.exe"; Tasks: deskt
 
 [Run]
 Filename: "{app}\ZP control.exe"; Description: "Open ZP control"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ZP control.exe"; Flags: nowait; Check: RestartAfterUpdate
 
 [Code]
 const
@@ -82,6 +83,11 @@ const
 function IsAutoUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:ZPCUPDATE|0}') = '1';
+end;
+
+function RestartAfterUpdate: Boolean;
+begin
+  Result := IsAutoUpdate and WizardSilent and (ExpandConstant('{param:ZPCRESTART|0}') = '1');
 end;
 
 function InitializeSetup: Boolean;
