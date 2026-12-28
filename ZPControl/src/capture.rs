@@ -537,7 +537,8 @@ fn graph(c: &Config, path: VideoPath) -> Result<String> {
         matches!(kind, "hwnd" | "hmonitor"),
         "Select a game window or monitor."
     );
-    let w = c.height * 16 / 9;
+    // The 4:2:0 encoders require even dimensions. 480p would truncate to 853.
+    let w = (c.height * 16 / 9).next_multiple_of(2);
     Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},{}[v]",
         u8::from(c.cursor),c.height,c.fps,path.filters(c.fps,(has_audio(c) || c.replay).then(now))))
 }
@@ -1781,6 +1782,30 @@ mod tests {
             .unwrap();
         assert!(graph.starts_with("[0:a]asplit=8[s0][s1][s2][s3][s4][s5][s6][s7];"));
         assert!(graph.contains("[s7]pan=stereo|c0=c14|c1=c15[a7]"));
+        Ok(())
+    }
+
+    #[test]
+    fn display_and_window_capture_use_even_widths_at_every_resolution() -> Result<()> {
+        for (height, width) in [
+            (360, 640),
+            (480, 854),
+            (720, 1280),
+            (1080, 1920),
+            (1440, 2560),
+            (2160, 3840),
+        ] {
+            for source in ["hmonitor:11", "hwnd:10"] {
+                let cfg = Config {
+                    source: source.into(),
+                    height,
+                    replay: true,
+                    ..Config::default()
+                };
+                let filter = graph(&cfg, VideoPath::Cpu)?;
+                assert!(filter.contains(&format!(":width={width}:height={height}:")));
+            }
+        }
         Ok(())
     }
 
