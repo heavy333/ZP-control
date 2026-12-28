@@ -6,23 +6,25 @@
 
 In **Capture**, set the replay length, resolution and frame rate. Enable **Start replay when a game opens** to let ZP control start and stop replay with the game. Keep ZP control running in the tray. If detection misses a game, use **Add game** and select its executable.
 
-For manual selection, expand **Choose a window or record manually**. Select a window or display. Close this section to go back to game detection.
+Click **Start replay** or use your shortcut at any time. ZP control uses the active game or the only game it detects. If several games are open, focus the one you want first.
+
+**With no game detected, replay captures the entire active display**, including other apps and notifications. If there is no active window, ZP control uses your primary display. **Include sound** records the selected system output on desktop. Check **Microphone** and any additional devices before starting. The banner shows the display number.
+
+To choose a different source, expand **Choose a window or record manually** and pick a window or display. That choice takes priority until you close the section. A manual replay stays on its original source until you stop it. Opening a game later does not switch the source.
 
 | Default shortcut | Action |
 | --- | --- |
-| Ctrl+Shift+F8 | Start replay with the selected source or a detected game |
+| Ctrl+Shift+F8 | Start replay on the selected source, detected game or active display |
 | Ctrl+Shift+F10 | Save the last part of the current replay |
 | Ctrl+Shift+F9 | Stop replay and discard unsaved footage, or toggle full recording when replay is off |
-
-When several games are open, focus the one you want. If a single recognized game window is visible, the shortcut can find it in the background.
 
 To remap a shortcut, open **Settings > Shortcuts**, select the action and press the keys or mouse side button. Escape cancels. Backspace or Delete clears the binding. Save your changes. A game can still receive a mouse side button you use for clipping.
 
 ## Replay notifications
 
-In **Settings > Windows**, use **Show replay tips in games** to see your shortcut when replay starts and a checkmark when a clip is saved. **ZP control notifications** controls other messages, including the hint when no game is found. You can turn the save sound on or off separately.
+In **Settings > Windows**, use **Show replay tips** to see your shortcut when replay starts and a checkmark when a clip is saved. **ZP control notifications** controls other messages, including startup errors. You can turn the save sound on or off separately.
 
-Banners appear at the top center of the game display in windowed and borderless modes. They follow your Windows animation settings and let clicks pass through to the game.
+Banners appear at the top center of the captured display on the desktop and in windowed or borderless games. They follow your Windows animation settings and let clicks pass through to the game.
 
 ## Where the replay is kept
 

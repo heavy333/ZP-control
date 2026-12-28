@@ -1,4 +1,4 @@
-ZP control 0.3.0
+ZP control 0.3.1
 Windows 10 and 11, x64
 
 Setup installs ZP control for your Windows account. The installed edition checks
@@ -14,8 +14,9 @@ These builds have no Windows publisher certificate. Windows may show a warning
 on first launch. The installed app verifies update signatures separately.
 
 Open Capture and check your microphone settings before starting. The microphone
-is on by default. From a recognized game, use Ctrl+Shift+F8 to start replay,
-Ctrl+Shift+F10 to save a clip and Ctrl+Shift+F9 to stop. With replay off,
+is on by default. Press Ctrl+Shift+F8 to start replay. With no game detected,
+replay captures your active display, including other apps and notifications.
+Use Ctrl+Shift+F10 to save a clip and Ctrl+Shift+F9 to stop. With replay off,
 Ctrl+Shift+F9 starts or stops a full recording.
 
 Replays, recordings and exported highlights stay in On this PC. Open a clip,
@@ -29,10 +30,10 @@ For an offline check, run this in PowerShell from the app folder.
 & '.\ZP control.exe' --self-check
 
 Guide: https://github.com/heavy333/ZP-control/tree/main/wiki
-Source: https://github.com/heavy333/ZP-control/tree/v0.3.0
+Source: https://github.com/heavy333/ZP-control/tree/v0.3.1
 
 ZP control is distributed under the MIT license. See LICENSE.txt and licenses.
 The separate FFmpeg and FFprobe programs come from Gyan's FFmpeg 9.1 essentials
 build. See media/LICENSE and media/README.txt for their license, build settings
 and component versions. The matching FFmpeg source archive is available at
-https://github.com/heavy333/ZP-control/releases/download/v0.3.0/FFmpeg-9.1-source.tar.gz
+https://github.com/heavy333/ZP-control/releases/download/v0.3.1/FFmpeg-9.1-source.tar.gz

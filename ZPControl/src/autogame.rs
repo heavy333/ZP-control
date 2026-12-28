@@ -134,13 +134,14 @@ pub(super) struct GameScanner {
 }
 
 impl GameScanner {
-    pub(super) fn scan(&mut self, custom: &[String]) -> Vec<DetectedGame> {
+    pub(super) fn scan(&mut self, custom: &[String]) -> Option<Vec<DetectedGame>> {
         let mut windows = Vec::<(usize, u32, usize)>::new();
         // Synchronous enumeration. Perform all executable/manifest I/O outside the callback.
-        unsafe {
-            EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM);
+        // A failed enumeration must never look like an empty desktop.
+        if unsafe { EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM) } == 0 {
+            return None;
         }
-        self.identify(windows, custom)
+        Some(self.identify(windows, custom))
     }
 
     // A manual recording needs only the selected HWND. Never pick another

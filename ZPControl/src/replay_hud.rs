@@ -5,7 +5,7 @@ const DEFAULT_SECONDS: u64 = 30;
 
 struct CaptureInfo {
     started: u64,
-    game: String,
+    label: String,
     seconds: u64,
 }
 
@@ -15,9 +15,20 @@ impl CaptureInfo {
             return None;
         }
         let config = &capture["config"];
+        let mut label = clean(config["game"].as_str().unwrap_or_default());
+        // A monitor can also be the source of a game-triggered replay. Prefer
+        // the game in that case, and never put a private window title on the HUD.
+        if label.is_empty() && config["source"].as_str().is_some_and(|id| id.starts_with("hmonitor:")) {
+            if let Some(number) = config["sourceName"].as_str()
+                .and_then(|name| name.strip_prefix("Display "))
+                .and_then(|number| number.parse::<u32>().ok())
+            {
+                label = format!("Display {number}");
+            }
+        }
         Some(Self {
             started: capture["started"].as_u64()?,
-            game: clean(config["game"].as_str().unwrap_or_default()),
+            label,
             seconds: config["seconds"]
                 .as_u64()
                 .filter(|seconds| *seconds > 0)
@@ -52,7 +63,7 @@ impl Notice {
             | "Export saved"
             | "Saved to Library"
             | "Saved on this PC and in Library" => Symbol::Saved,
-            "No game found" => Symbol::Game,
+            "Game window changed" => Symbol::Game,
             "Replay started" | "Automatic replay started" | "Replay on" => Symbol::Replay,
             "Recording started" => Symbol::Recording,
             "Replay didn't start"
@@ -92,10 +103,10 @@ impl Notice {
             return None;
         }
         let secondary = clean(value["body"].as_str().unwrap_or_default());
-        if title == "Replay didn't start" && secondary == super::NO_GAME {
+        if title == "Replay didn't start" && secondary == super::GAME_CHANGED {
             return Some(Self {
-                title: "No game found".to_owned(),
-                secondary: "Pick a window or add a game in Capture.".to_owned(),
+                title: "Game window changed".to_owned(),
+                secondary: "Try again or choose a source in Capture.".to_owned(),
             });
         }
         if title.is_empty() {
@@ -108,10 +119,10 @@ impl Notice {
     }
 
     fn start(info: &CaptureInfo, settings: &Value) -> Self {
-        let title = if info.game.is_empty() {
+        let title = if info.label.is_empty() {
             "Replay on".to_owned()
         } else {
-            format!("Replay on {}", info.game)
+            format!("Replay on {}", info.label)
         };
         let key = clean(settings["replayKey"].as_str().unwrap_or_default());
         let key = if key.is_empty() { "Shortcut off" } else { &key };
@@ -124,7 +135,7 @@ impl Notice {
     fn saved(info: &CaptureInfo) -> Self {
         Self {
             title: "Replay saved".to_owned(),
-            secondary: info.game.clone(),
+            secondary: info.label.clone(),
         }
     }
 }
@@ -160,7 +171,7 @@ struct Queue(VecDeque<Entry>);
 impl Queue {
     // The front entry owns the visible window and the running timer.
     fn push(&mut self, entry: Entry) -> bool {
-        // A game opening makes a missing-game message obsolete. Saving
+        // Starting replay makes a stale game warning obsolete. Saving
         // replaces the tip immediately, even during the initial animation.
         let saved = entry.notice.title == "Replay saved";
         if saved || entry.notice.symbol() == Symbol::Replay {
@@ -749,6 +760,22 @@ mod tests {
     }
 
     #[test]
+    fn desktop_banner_names_the_display_unless_a_game_is_known() {
+        let mut value = capture("");
+        value["config"]["source"] = json!("hmonitor:43");
+        value["config"]["sourceName"] = json!("Display 2");
+        let info = CaptureInfo::from_capture(&value).unwrap();
+        let notice = Notice::start(&info, &json!({"replayKey":"Alt+V"}));
+        assert_eq!(notice.title, "Replay on Display 2");
+        assert_eq!(notice.symbol(), Symbol::Replay);
+        assert_eq!(notice.secondary, "Alt+V · last 45 seconds");
+        assert_eq!(Notice::saved(&info).secondary, "Display 2");
+        value["config"]["game"] = json!("Sample game");
+        let info = CaptureInfo::from_capture(&value).unwrap();
+        assert_eq!(Notice::start(&info, &json!({})).title, "Replay on Sample game");
+    }
+
+    #[test]
     fn start_text_has_quiet_fallbacks() {
         let mut value = capture("");
         value["config"]["seconds"] = Value::Null;
@@ -798,8 +825,8 @@ mod tests {
     fn replay_error_keeps_the_action_and_other_failures_keep_their_reason() {
         let event = |s: &str| json!({"title":"Replay didn't start", "body":s});
         let missing =
-            Notice::notification(&event(super::super::NO_GAME), &json!({}), false).unwrap();
-        assert_eq!(missing.title, "No game found");
+            Notice::notification(&event(super::super::GAME_CHANGED), &json!({}), false).unwrap();
+        assert_eq!(missing.title, "Game window changed");
         assert_eq!(missing.symbol(), Symbol::Game);
         assert!(missing.secondary.contains("Capture"));
         let issue = Notice::notification(&event("Device missing"), &json!({}), false).unwrap();

@@ -172,8 +172,8 @@ function report(err) {
   const message = err?.message || String(err);
   if (message === "Canceled") return;
   if (err?.notified) return announce(message);
-  if (err?.replayError && message.startsWith("No game window found."))
-    return toast("Pick a window or add a game in Capture.", "game", "No game found");
+  if (err?.replayError && message.startsWith("The game window changed."))
+    return toast("Try again or choose a source in Capture.", "game", "Game window changed");
   toast(message, "bad", err?.replayError || "");
 }
 function go(fn) {
@@ -837,7 +837,7 @@ function renderShell() {
     : !railKey ? `${railName} · Shortcut off` : railName;
   const bookmarkTitle = railKey && !S.hotkeyError ? `Add bookmark · ${railKey}` : "Add bookmark";
   const railTitle = recording ? bookmarkTitle : S.hotkeyError || (railKey
-    ? `Start instant replay · ${railKey}`
+    ? `Start instant replay · ${railKey} · Selected source, game or active display`
     : `${railName} shortcut is off`);
   const railAction = recording ? "bookmark" : "quickStartReplay";
   const captureRow = capture?.replay ? "" :
@@ -3884,7 +3884,7 @@ function settings() {
       )).join("")}
     </div>
     <p id="shortcutStatus" class="help" role="status">${shortcutHelp}</p>
-    ${message("Shortcuts work while ZP control is in the tray. Start replay uses the window or display you chose in Capture. Otherwise it records the active game, or the only game open. If several games are open, switch to the one you want first.")}
+    ${message("Shortcuts work in the tray. Start replay uses your selection in Capture, then the active game or the only game open. With no game detected, it records the entire active display. If several games are open, focus the one you want.")}
     <div class="error">${esc(S.hotkeyError)}</div>`,
     );
   }
@@ -3895,7 +3895,7 @@ function settings() {
         `<div class="settingsRows">${check("tray", st.tray, "Close to the system tray", "Keep shortcuts available. Active capture and transfers always stay in the tray.")}
     ${check("notify", st.notify, "ZP control notifications", "Show uploads, previews and errors at the top of your screen.")}
     ${check("replaySound", st.replaySound !== false, "Play a sound when a replay is saved", "Works even when ZP control notifications are off.")}
-    ${check("replayHud", st.replayHud !== false, "Show replay tips in games", "See your shortcut when replay starts and a confirmation when you save a clip. Works in windowed and borderless games.")}
+    ${check("replayHud", st.replayHud !== false, "Show replay tips", "See the replay shortcut and save confirmation on your desktop and in windowed or borderless games.")}
     ${check("context", st.context, "Add “Upload to Zipline” to File Explorer", "Opens the selected file for review. Disable before moving or deleting ZP control. On Windows 11 check Show more options.")}
     </div>`,
       ) +
@@ -4252,7 +4252,7 @@ function manualAudioNote() {
   if (source.startsWith("hwnd:") && $("#cap_gameOnly")?.checked)
     return "Game-only audio follows the game. Microphone audio is separate.";
   if (source) return "System audio records the selected output and may include other apps.";
-  return "Start replay uses the current game unless you choose a window or display below.";
+  return "Choose a window or display to override game detection for this session.";
 }
 function captureForm() {
   const form = $("#source");
@@ -4332,7 +4332,7 @@ function automaticReplayPanel(auto) {
         </div>
       </div>
       <p class="help" id="autoPrivacy" role="status"></p>
-      <div class="captureToggles">${check("autoReplaySound", auto.sound, "Include sound")}
+      <div class="captureToggles">${check("autoReplaySound", auto.sound, "Include sound", "Desktop replay uses the selected system output.")}
         ${check("autoReplayMic", auto.mic, "Microphone", "Save your microphone on a separate track.")}</div>
     </div>`,
     "Installed games are recognized automatically. Add a game only if it’s missed.",
@@ -4359,7 +4359,7 @@ function bindAutomaticReplay(auto) {
       : "";
     note.textContent = (mode.value === "desktop"
       ? "Records the whole display, including other apps and notifications. System audio records the selected output."
-      : "Records only the game window. Game-only audio follows the game and may include in-game chat.") + disclosure;
+      : "Automatic replay records only the game window. Game audio may include in-game chat.") + disclosure;
   }
   function showGames() {
     list.innerHTML = games.map((path, i) => {
@@ -4411,6 +4411,13 @@ function bindAutomaticReplay(auto) {
   }));
 }
 
+function captureSourceOptions(sources) {
+  return [
+    ["", "Game or active display"],
+    ...sources.map((v) => [v.id, `${v.name} · ${v.width} × ${v.height}`]),
+  ];
+}
+
 async function refreshCaptureSources() {
   const request = ++sourcesRequest,
     input = $("#source");
@@ -4420,10 +4427,7 @@ async function refreshCaptureSources() {
     sources = await call("sources");
   if (request !== sourcesRequest || input !== $("#source") || !input.isConnected || tab !== "capture" || capture) return;
   const source = sources.some((v) => v.id === selectedId && v.name === previous?.name) ? selectedId : "";
-  const sourcePairs = [
-    ["", "Detect game automatically"],
-    ...sources.map((v) => [v.id, `${v.name} · ${v.width} × ${v.height}`]),
-  ];
+  const sourcePairs = captureSourceOptions(sources);
   studio = { ...studio, sources };
   input.innerHTML = options(sourcePairs, source);
   if (source !== selectedId) {
@@ -4500,14 +4504,11 @@ async function capturePage(preserveDraft = true) {
   if (!source && remembered)
     lastCapture = { ...lastCapture, source: "", sourceName: "", game: "" };
   const value = (key) => lastCapture?.[key] ?? c[key];
-  const sourcePairs = [
-    ["", "Detect game automatically"],
-    ...sources.map((v) => [v.id, `${v.name} · ${v.width} × ${v.height}`]),
-  ];
+  const sourcePairs = captureSourceOptions(sources);
   $("#page").innerHTML = `<div class="toolsView captureView">${pageTitle("Capture", btn("folder", "Recordings", "folder-open", "secondary", "record") + '<button type="button" class="primary" id="saveAutoReplay">Save changes</button>')}
     <div class="studioGrid">
       <div class="studioActions stack">
-        <section class="captureAction"><div class="actionHeading"><h3>Instant replay</h3><p>Start replay uses the current game unless you choose a window or display below.</p></div>
+        <section class="captureAction"><div class="actionHeading"><h3>Instant replay</h3><p>Replay captures your game. If no game is detected, it records the active display, including other apps and notifications.</p></div>
           <div class="actionControl"><div class="spacer">${btn("startReplay", "Start replay", "history", "primary fill")}</div><span class="actionHotkey"><small>Start</small><kbd>${esc(st.startReplayKey || "No shortcut")}</kbd></span><span class="actionHotkey"><small>Save replay</small><kbd>${esc(st.replayKey || "No shortcut")}</kbd></span></div>
         </section>
         ${automaticReplayPanel(auto)}

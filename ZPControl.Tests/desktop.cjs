@@ -312,12 +312,20 @@ async function start() {
     inputs: ["Test mic", "Aux Mix", "USB Mic"],
     outputs: ["Test speakers", "Chat Output"],
   };
-  let captureRequests = null, replayErrorShown = null, deletePlan;
+  let captureRequests = null, replayErrorShown = null, replayStarts = null, deletePlan;
   const deleteRequests = [];
   await client.exposeFunction("relay", async (msg) => {
     const a = JSON.parse(msg);
+    if (a.op === "startReplayShortcut" && replayStarts) {
+      replayStarts.push(a.value);
+      return { id: a.id, data: {
+        started: Date.now(), replay: true, automatic: false, name: "Display 2",
+        config: { source: "hmonitor:2", sourceName: "Display 2", game: "", replay: true,
+          seconds: 30, height: 1080, fps: 60, cursor: true, mic: false, system: true },
+      } };
+    }
     if (a.op === "startReplayShortcut" && replayErrorShown !== null)
-      return {id:a.id, error:"No game window found. Go to Capture to select a window or add a game.",
+      return {id:a.id, error:"The game window changed. Try again or choose a source in Capture.",
         replayError:"Replay didn't start", notified: replayErrorShown};
     if (a.op === "sources") return { id: a.id, data: [
       { id: "hwnd:1", name: "Synthetic Game", width: 1280, height: 720, kind: "Window" },
@@ -1082,26 +1090,48 @@ async function start() {
   }
   assert.match(await $("button#addAutoGame").textContent(), /add/i);
   await snap("capture");
-  // A replay launched from Capture can fail before there's a game. Windows
-  // reports whether its click-through banner was actually presented.
+  // All manual entry points leave the game/display decision to Windows.
   const startReplay = $('#page [data-act="startReplay"]');
+  assert.match(await $(".captureAction").first().innerText(), /active display.*notifications/);
+  replayStarts = [];
+  for (const start of [
+    () => startReplay.click(),
+    () => $('#foot [data-act="quickStartReplay"]').click(),
+    () => page.evaluate(() => window.receiveZipline("action", "startReplay")),
+  ]) {
+    await start();
+    await $(".captureLive").waitFor();
+    assert.match(await $(".liveSummary").innerText(), /Display 2/);
+    assert.match(await $(".liveSummary").innerText(), /System audio/);
+    assert.match(await $(".captureLive").innerText(), /Other apps and notifications/);
+    assert.equal(await $("#toasts .toast.game").count(), 0);
+    await page.evaluate(() => window.receiveZipline("capture", null));
+    await startReplay.waitFor();
+    await page.waitForFunction(() => !capBusy);
+    assert.equal(await $("#autoReplayEnabled").isChecked(), false);
+  }
+  assert.deepEqual(replayStarts, [null, null, null]);
+  replayStarts = null;
+
+  // If a detected game disappears, avoid broadening the source. Report its
+  // warning in the app only when Windows could not show the banner.
   const clearFeedback = () => page.evaluate(() => document.querySelector("#toasts").replaceChildren());
   await clearFeedback();
   replayErrorShown = true;
   await startReplay.click();
-  await $("#toasts .noticeReader").filter({ hasText: "No game window found" }).waitFor({ state: "attached" });
+  await $("#toasts .noticeReader").filter({ hasText: "The game window changed" }).waitFor({ state: "attached" });
   assert.equal(await $("#toasts .toast").count(), 0, "One visual confirmation per action");
   replayErrorShown = false;
   await startReplay.focus();
   await page.keyboard.press("Enter");
-  const noGame = $("#toasts .toast.game");
-  await noGame.waitFor();
-  assert.match(await noGame.innerText(), /No game found[\s\S]*Capture/);
+  const changedGame = $("#toasts .toast.game");
+  await changedGame.waitFor();
+  assert.match(await changedGame.innerText(), /Game window changed[\s\S]*Capture/);
   assert(await startReplay.evaluate(el => document.activeElement === el));
-  const firstNotice = await noGame.elementHandle();
+  const firstNotice = await changedGame.elementHandle();
   await startReplay.click();
   await page.waitForFunction(() => !capBusy);
-  assert.equal(await noGame.count(), 1);
+  assert.equal(await changedGame.count(), 1);
   assert(await firstNotice.evaluate(el => el.isConnected), "Repeated errors keep the same banner");
   await firstNotice.dispose();
   await page.emulateMedia({ reducedMotion: "reduce" });

@@ -25,7 +25,7 @@ Quit from the tray. For the installed edition, use **Windows Settings > Apps > I
 
 Open **Capture**. Recording is off until you start it. The microphone is enabled by default for both replay and manual recording. Clear it in the section you use if you want to leave your voice out, then select **Save changes**.
 
-Open a game and press **Ctrl+Shift+F8**. Play for a few seconds, then press **Ctrl+Shift+F10**. A sound confirms the save. Open **On this PC** to see it. Press **Ctrl+Shift+F9** to stop replay.
+Press **Ctrl+Shift+F8** to start replay. If no game is detected, the whole active display is captured, including notifications. Check the source in **Capture**. After a few seconds, press **Ctrl+Shift+F10**. A sound confirms the save. Open **On this PC** to see it. Press **Ctrl+Shift+F9** to stop replay.
 
 ## Connect Zipline
 

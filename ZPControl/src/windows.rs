@@ -34,7 +34,7 @@ use tray_icon::{
 };
 use windows_sys::Win32::{
     Foundation::{LocalFree, HWND, LPARAM, RECT},
-    Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+    Graphics::Gdi::{EnumDisplayMonitors, MonitorFromWindow, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY},
     Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     },
@@ -421,71 +421,65 @@ fn automatic_config(settings: &Value, game: &DetectedGame, available: &Value) ->
     Ok(cfg)
 }
 
-const NO_GAME: &str = "No game window found. Go to Capture to select a window or add a game.";
+const GAME_CHANGED: &str = "The game window changed. Try again or choose a source in Capture.";
+const DISPLAY_CHANGED: &str = "The display is unavailable. Choose a display in Capture and try again.";
+const SCAN_FAILED: &str = "Windows couldn't check for games. Try again or choose a source in Capture.";
 
-fn manual_replay_game<'a>(
-    games: &'a [DetectedGame],
+#[derive(Clone, Copy)]
+enum ManualReplayTarget<'a> {
+    Game(&'a DetectedGame),
+    Desktop(usize),
+}
+
+fn manual_replay_target(
+    games: &[DetectedGame],
     foreground: usize,
-    available: &Value,
-) -> Result<&'a DetectedGame> {
-    ensure!(foreground != 0, "{}", NO_GAME);
-    let sources = available.as_array().context(NO_GAME)?;
-    // Focus and scanning are separate operations. Never use inconsistent
-    // foreground flags to guess which background game to capture.
-    ensure!(
-        games
-            .iter()
-            .all(|game| game.foreground == (game.hwnd == foreground)),
-        "{}",
-        NO_GAME
-    );
-    if let Some(game) = games
-        .iter()
-        .find(|game| game.foreground && game.hwnd == foreground)
-    {
-        return Ok(game);
+    display: impl FnOnce() -> usize,
+) -> Result<ManualReplayTarget<'_>> {
+    // Desktop capture is only a manual choice after a successful, empty scan.
+    // Never widen capture when a game is ambiguous or has just disappeared.
+    if games.is_empty() {
+        let monitor = display();
+        ensure!(monitor != 0, "{DISPLAY_CHANGED}");
+        return Ok(ManualReplayTarget::Desktop(monitor));
     }
-    ensure!(!games.is_empty(), "{}", NO_GAME);
+    ensure!(
+        foreground != 0 && games.iter().all(|game| {
+            game.hwnd != 0 && game.foreground == (game.hwnd == foreground)
+        }),
+        "{GAME_CHANGED}"
+    );
+    if let Some(game) = games.iter().find(|game| game.foreground) {
+        return Ok(ManualReplayTarget::Game(game));
+    }
     ensure!(
         games.len() == 1,
         "Several games are open. Switch to the game you want or select it in Capture."
     );
-    let game = &games[0];
-    ensure!(game.hwnd != 0, "{}", NO_GAME);
-    let source = format!("hwnd:{}", game.hwnd);
-    ensure!(
-        sources
-            .iter()
-            .any(|item| item["id"].as_str() == Some(source.as_str())),
-        "{}",
-        NO_GAME
-    );
-    Ok(game)
+    Ok(ManualReplayTarget::Game(&games[0]))
 }
 
 fn manual_replay_config(
     settings: &Value,
-    games: &[DetectedGame],
-    foreground: usize,
+    target: ManualReplayTarget<'_>,
     available: &Value,
 ) -> Result<crate::capture::Config> {
-    let game = manual_replay_game(games, foreground, available)?;
-    let source = format!("hwnd:{}", game.hwnd);
+    let (source, game, missing) = match target {
+        ManualReplayTarget::Game(game) => (format!("hwnd:{}", game.hwnd), game.name.as_str(), GAME_CHANGED),
+        ManualReplayTarget::Desktop(monitor) => (format!("hmonitor:{monitor}"), "", DISPLAY_CHANGED),
+    };
     let selected = available
         .as_array()
         .and_then(|list| list.iter().find(|item| item["id"] == source))
-        .context("The game window is no longer available. Refresh and select it again in Capture.")?;
+        .context(missing)?;
     let mut cfg: crate::capture::Config = serde_json::from_value(settings["capture"].clone())?;
     cfg.source = source;
-    cfg.source_name = selected["name"]
-        .as_str()
-        .context("Windows couldn't identify the game window.")?
-        .into();
-    cfg.game = game.name.clone();
+    cfg.source_name = selected["name"].as_str().filter(|s| !s.is_empty()).context(missing)?.into();
+    cfg.game = game.into();
     cfg.replay = true;
     let auto = &settings["autoReplay"];
     cfg.system = auto["sound"] == true;
-    cfg.game_only = cfg.system;
+    cfg.game_only = cfg.system && matches!(target, ManualReplayTarget::Game(_));
     cfg.mic = auto["mic"] == true;
     crate::capture::validate_extra_audio(&cfg.extra_audio)?;
     Ok(cfg)
@@ -545,7 +539,9 @@ impl AutomaticReplay {
             return;
         }
         let custom = custom_games(auto);
-        let games = self.scanner.get_or_insert_with(Default::default).scan(&custom);
+        let Some(games) = self.scanner.get_or_insert_with(Default::default).scan(&custom) else {
+            return;
+        };
         self.seen.retain(|key, game| {
             games.iter().any(|g| (g.pid, g.started) == *key) || autogame::still_running(game)
         });
@@ -636,32 +632,32 @@ fn start_replay_shortcut(app: &Arc<Core>, v: &Value) -> Result<Value> {
     let settings = app.data.lock().settings.clone();
     let custom = custom_games(&settings["autoReplay"]);
     let mut scanner = autogame::GameScanner::default();
-    let games = scanner.scan(&custom);
-    let foreground = unsafe { GetForegroundWindow() } as usize;
-    let available = sources();
-    let cfg = manual_replay_config(&settings, &games, foreground, &available)?;
-    let hwnd = cfg
-        .source
-        .strip_prefix("hwnd:")
-        .and_then(|id| id.parse::<usize>().ok());
-    let game = games.iter().find(|game| Some(game.hwnd) == hwnd);
-    let capture = serde_json::to_value(&cfg)?;
-    // Revalidate the pinned opening, without reselecting after a focus change.
-    let current_games = scanner.scan(&custom);
-    ensure!(
-        game.is_some_and(|game| {
+    let games = scanner.scan(&custom).context(SCAN_FAILED)?;
+    let foreground = unsafe { GetForegroundWindow() };
+    let target = manual_replay_target(&games, foreground as usize, || unsafe {
+        // With no foreground window Windows returns the primary monitor.
+        MonitorFromWindow(foreground, MONITOR_DEFAULTTOPRIMARY) as usize
+    })?;
+    let cfg = manual_replay_config(&settings, target, &sources())?;
+    // Pin the original target through startup. The record path also verifies
+    // the source ID and name against a fresh enumeration under the capture lock.
+    let current_games = scanner.scan(&custom).context(SCAN_FAILED)?;
+    match target {
+        ManualReplayTarget::Game(game) => ensure!(
             current_games.iter().any(|current| {
                 current.hwnd == game.hwnd
                     && current.pid == game.pid
                     && current.started == game.started
-                    && current.exe.as_str() == game.exe.as_str()
-            }) && autogame::still_running(game)
-        }) && sources().as_array().is_some_and(|list| {
-            list.iter().any(|source| source["id"].as_str() == Some(cfg.source.as_str()))
-        }),
-        "The game window changed. Choose a window or display in Capture and try again."
-    );
-    app.capture_action("record", &capture)
+                    && current.exe == game.exe
+            }) && autogame::still_running(game),
+            "{GAME_CHANGED}"
+        ),
+        ManualReplayTarget::Desktop(monitor) => {
+            ensure!(current_games.is_empty(), "{GAME_CHANGED}");
+            ensure!(autogame::display_present(monitor), "{DISPLAY_CHANGED}");
+        }
+    }
+    app.capture_action("record", &serde_json::to_value(&cfg)?)
 }
 
 pub fn handle(app: &Arc<Core>, op: &str, v: Value) -> Result<Value> {
@@ -1517,6 +1513,69 @@ mod tests {
         Ok(())
     }
 
+    fn select_manual_replay(
+        settings: &Value,
+        games: &[DetectedGame],
+        foreground: usize,
+        available: &Value,
+    ) -> Result<crate::capture::Config> {
+        let target = manual_replay_target(games, foreground, || 43)?;
+        manual_replay_config(settings, target, available)
+    }
+
+    #[test]
+    fn manual_replay_without_games_uses_the_active_display_and_replay_audio() -> Result<()> {
+        let settings = json!({
+            "capture":{"source":"hwnd:99","sourceName":"Old","game":"Previous game","fps":30,
+                       "seconds":120,"height":1080,"outputDevice":"Speakers","micDevice":"Chat Mix",
+                       "extraAudio":[{"kind":"output","name":"Discord"}]},
+            "autoReplay":{"enabled":false,"mode":"game","sound":true,"mic":false}
+        });
+        let available = json!([
+            {"id":"hmonitor:17","name":"Display 1"},
+            {"id":"hwnd:99","name":"Browser"},
+            {"id":"hmonitor:43","name":"Display 2"}
+        ]);
+        let cfg = select_manual_replay(&settings, &[], 99, &available)?;
+        assert_eq!(cfg.source, "hmonitor:43");
+        assert_eq!(cfg.source_name, "Display 2");
+        assert!(cfg.game.is_empty() && cfg.replay && cfg.system && !cfg.game_only && !cfg.mic);
+        assert_eq!((cfg.seconds, cfg.fps, cfg.height), (120, 30, 1080));
+        assert_eq!(cfg.output_device, "Speakers");
+        assert_eq!(cfg.mic_device, "Chat Mix");
+        assert_eq!(cfg.extra_audio[0].name, "Discord");
+        assert_eq!(settings["autoReplay"]["enabled"], false);
+        assert_eq!(settings["capture"]["source"], "hwnd:99");
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_shortcut_handles_no_focus_and_respects_disabled_audio() -> Result<()> {
+        let settings = json!({
+            "capture":{"system":true,"mic":true,"gameOnly":true},
+            "autoReplay":{"enabled":true,"mode":"desktop","sound":false,"mic":false}
+        });
+        let available = json!([{"id":"hmonitor:43","name":"Display 1"}]);
+        let cfg = select_manual_replay(&settings, &[], 0, &available)?;
+        assert!(cfg.replay && !cfg.game_only && !cfg.system && !cfg.mic);
+        assert_eq!(cfg.source, "hmonitor:43");
+        let mut mic_only = settings.clone();
+        mic_only["autoReplay"]["mic"] = json!(true);
+        let cfg = select_manual_replay(&mic_only, &[], 0, &available)?;
+        assert!(cfg.mic && !cfg.system);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_replay_never_substitutes_another_monitor_or_window() {
+        let settings = json!({"capture":{}, "autoReplay":{"sound":false,"mic":false}});
+        let wrong = json!([{"id":"hwnd:43","name":"Mail"},{"id":"hmonitor:17","name":"Display 1"}]);
+        let err = select_manual_replay(&settings, &[], 43, &wrong).unwrap_err();
+        assert_eq!(err.to_string(), DISPLAY_CHANGED);
+        assert!(manual_replay_target(&[], 0, || 0).is_err());
+        assert!(select_manual_replay(&settings, &[], 0, &json!([])).is_err());
+    }
+
     #[test]
     fn manual_replay_selects_only_the_foreground_game() {
         let settings = json!({
@@ -1533,7 +1592,7 @@ mod tests {
         background.foreground = false;
         background.name = "Background".into();
         let game = fake_game();
-        let cfg = manual_replay_config(
+        let cfg = select_manual_replay(
             &settings,
             &[background.clone(), game.clone()],
             12,
@@ -1549,18 +1608,18 @@ mod tests {
         assert_eq!(cfg.extra_audio[0].name, "Aux Mic");
         let mut invalid = settings.clone();
         invalid["capture"]["extraAudio"] = json!([{"kind":"input","name":""}]);
-        assert!(manual_replay_config(
+        assert!(select_manual_replay(
             &invalid,
             &[background.clone(), game.clone()],
             12,
             &available,
         )
         .is_err());
-        assert!(manual_replay_config(&settings, &[background, game], 11, &available).is_err());
+        assert!(select_manual_replay(&settings, &[background, game], 11, &available).is_err());
     }
 
     #[test]
-    fn manual_replay_has_no_desktop_fallback() {
+    fn manual_replay_never_switches_a_stale_game_to_desktop() {
         let settings = json!({
             "capture":{},
             "autoReplay":{"enabled":true,"mode":"desktop","sound":true,"mic":false}
@@ -1568,9 +1627,9 @@ mod tests {
         let available = json!([{"id":"hmonitor:43","name":"Display 2"}]);
         let game = fake_game();
         // A foreground detection and an available monitor must not select desktop capture.
-        assert!(manual_replay_config(&settings, &[game.clone()], 12, &available).is_err());
-        assert!(manual_replay_config(&settings, &[game.clone()], 0, &available).is_err());
-        assert!(manual_replay_config(&settings, &[game], 11, &available).is_err());
+        assert!(select_manual_replay(&settings, &[game.clone()], 12, &available).is_err());
+        assert!(select_manual_replay(&settings, &[game.clone()], 0, &available).is_err());
+        assert!(select_manual_replay(&settings, &[game], 11, &available).is_err());
     }
 
     #[test]
@@ -1585,20 +1644,13 @@ mod tests {
         ]);
         let mut game = fake_game();
         game.foreground = false;
-        let cfg = manual_replay_config(&settings, &[game.clone()], 99, &available).unwrap();
+        let cfg = select_manual_replay(&settings, &[game.clone()], 99, &available).unwrap();
         assert_eq!(cfg.source, "hwnd:12");
         assert_eq!(cfg.game, "Sample");
         assert!(cfg.replay && cfg.system && cfg.game_only && cfg.mic);
-        assert!(manual_replay_config(&settings, &[game.clone()], 0, &available).is_err());
-        let error = manual_replay_config(&settings, &[], 99, &available)
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.to_string(),
-            "No game window found. Go to Capture to select a window or add a game."
-        );
+        assert!(select_manual_replay(&settings, &[game.clone()], 0, &available).is_err());
         game.hwnd = 0;
-        assert!(manual_replay_config(&settings, &[game], 99, &available).is_err());
+        assert!(select_manual_replay(&settings, &[game], 99, &available).is_err());
     }
 
     #[test]
@@ -1616,7 +1668,7 @@ mod tests {
         background.foreground = false;
         let mut game = fake_game();
         game.foreground = false;
-        let error = manual_replay_config(
+        let error = select_manual_replay(
             &settings,
             &[background.clone(), game.clone()],
             99,
@@ -1630,7 +1682,7 @@ mod tests {
         );
         let only_one_source = json!([{"id":"hwnd:12","name":"Sample window"}]);
         assert!(
-            manual_replay_config(&settings, &[background, game], 99, &only_one_source).is_err()
+            select_manual_replay(&settings, &[background, game], 99, &only_one_source).is_err()
         );
     }
 
@@ -1648,7 +1700,7 @@ mod tests {
         background.hwnd = 11;
         background.foreground = false;
         let game = fake_game();
-        let cfg = manual_replay_config(
+        let cfg = select_manual_replay(
             &settings,
             &[background.clone(), game.clone()],
             12,
@@ -1657,7 +1709,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.source, "hwnd:12");
         let missing_foreground = json!([{"id":"hwnd:11","name":"Background"}]);
-        assert!(manual_replay_config(
+        assert!(select_manual_replay(
             &settings,
             &[background, game.clone()],
             12,
@@ -1666,8 +1718,8 @@ mod tests {
         .is_err());
         let mut stale = game.clone();
         stale.foreground = false;
-        assert!(manual_replay_config(&settings, &[stale], 12, &available).is_err());
-        assert!(manual_replay_config(&settings, &[game], 11, &available).is_err());
+        assert!(select_manual_replay(&settings, &[stale], 12, &available).is_err());
+        assert!(select_manual_replay(&settings, &[game], 11, &available).is_err());
     }
 
     #[test]

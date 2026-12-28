@@ -20,7 +20,7 @@ The portable edition needs a new ZIP for each update. [Choose a download](Gettin
 
 ## Replay cannot find the game
 
-Bring the game window into focus. If detection still misses it, open **Capture > Add game** and choose the game executable. You can also pick the window manually. Check **Settings > Shortcuts** for conflicts with other apps.
+If the banner shows a display instead of your game, replay is capturing the whole screen. Stop replay and focus the game window. If detection still misses it, open **Capture > Add game** and choose the game executable. You can also pick the window manually. Check **Settings > Shortcuts** for conflicts with other apps.
 
 ## Audio is missing
 

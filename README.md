@@ -30,7 +30,7 @@ ZP control is a Windows companion app for [Zipline](https://github.com/diced/zip
 
 ### Core features
 
-- Start instant replay when a supported game opens. Set separate shortcuts for 15, 30 and 60 second clips.
+- Start instant replay on your desktop or in a game. Optionally start it when a supported game opens. Set separate shortcuts for 15, 30 and 60 second clips.
 - Buffer instant replay in [RAM](wiki/Performance.md) with automatic fallback to disk.
 - Record a game window or an entire display with game/system audio, your microphone, and extra input and output devices simultaneously.
 - Turn bookmarks into highlights without cutting up the full recording.
@@ -48,7 +48,7 @@ ZP control is a Windows companion app for [Zipline](https://github.com/diced/zip
 
 1. Choose one download. If you're switching editions, quit the running copy from the tray first.
 2. Open **Capture** and check your audio settings. **Microphone is on by default.**
-3. With a game in focus, press **Ctrl+Shift+F8** to start replay. Press **Ctrl+Shift+F10** to save a clip.
+3. Press **Ctrl+Shift+F8** to start replay. If no game is detected, replay captures your entire active display. Press **Ctrl+Shift+F10** to save a clip.
 
 Replays, recordings and exported highlights stay in **On this PC**. Open a clip to trim it or mute individual tracks, then choose **Share on Zipline**. Connect your server under **Settings > Account**. To keep the original after sharing, turn off **Remove local clips after verification** under **Settings > Sharing**.
 
