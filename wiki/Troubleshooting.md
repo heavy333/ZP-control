@@ -24,7 +24,7 @@ Bring the game window into focus. If detection still misses it, open **Capture >
 
 ## Audio is missing
 
-Use **Preview edit** to hear the final mix. The source player may only play one track. In Capture, check that the correct microphone and output are selected, then choose **Refresh devices** and **Save changes**. If game audio is unavailable on your Windows version, system audio can include sounds from other apps.
+Play the clip and check the player volume, track checkboxes and mute buttons. Each track responds as you adjust it. In Capture, check that the correct microphone and output are selected, then choose **Refresh devices** and **Save changes**. If game audio is unavailable on your Windows version, system audio can include sounds from other apps.
 
 ## An upload needs attention
 

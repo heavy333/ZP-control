@@ -28,7 +28,9 @@ Banners appear at the top center of the game display in windowed and borderless 
 
 While replay is running, expand **Advanced settings**. **Replay buffer** shows how many seconds ZP control keeps and whether it uses RAM or disk. **Frame conversion** shows whether the GPU or CPU prepares frames for the encoder. See [performance and memory use](Performance.md) for measurements and fallback conditions.
 
-A saved replay can include up to about two seconds before the start of playback. The player normally skips those frames, but they can still be recovered from the file. For sensitive footage, turn off automatic uploads in **Settings > Sharing** before you save a replay. [Trim the clip](Editing.md) and check **Advanced settings > Always re-encode video** before sharing it.
+Saving a replay keeps the full-quality clip in **On this PC** with separate audio tracks. You can [edit the clip](Editing.md) before sharing it. ZP control [compresses large replays](Sharing.md#local-compression-before-upload) when you choose to upload them.
+
+A saved replay can include up to about two seconds before the start of playback. The player normally skips those frames, but they can still be recovered from the file. For sensitive footage, [trim the clip](Editing.md) and check **Advanced settings > Always re-encode video** before sharing it.
 
 ## Picture and sound
 
@@ -37,7 +39,17 @@ A saved replay can include up to about two seconds before the start of playback.
 - **System audio** includes other apps using the selected output. Choosing that output leaves Windows playback settings alone.
 - **Microphone** records a separate track. Manual capture and automatic replay remember their own microphone settings.
 
-Choose an input and output under **Audio devices** and select **Save changes**. Windows default follows the default device when you start. Game audio follows the game. Use **Refresh devices** after connecting a headset.
+### Audio devices
+
+Choose an input and output and select **Save changes**. Windows default follows the default device when you start. Game audio follows the game. Use **Refresh devices** after connecting a headset.
+
+Add up to 6 extra input or output audio devices alongside the primary system or game audio and microphone, for up to 8 stereo tracks total. Extra inputs record microphones or other capture devices. Extra outputs record playback through WASAPI loopback.
+
+ZP control uses WASAPI loopback to record playback outputs without changing Windows audio routing or default devices. Game-only capture uses process loopback for the game, independently of extra output devices. An extra output can include other apps playing through that endpoint, not just the game.
+
+Tracks are ordered as game or system audio, then microphone, then extra devices in the order added. Explicitly named devices use their exact Windows endpoint names as track labels. **Windows default** keeps the labels **System audio** or **Microphone**.
+
+Manual capture and automatic replay share the same extra-device selection. Extra devices keep recording even when primary system audio or the microphone is turned off, so check every selected track before sharing. Disconnected devices stay marked until a refresh removes them or you remove the selection. Missing, ambiguous or duplicate devices fail with an error instead of silently falling back to another device.
 
 ## Full recordings
 

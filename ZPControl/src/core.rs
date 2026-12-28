@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -64,6 +64,13 @@ pub struct State {
     pub hidden: HashMap<PathBuf, u64>,
     pub jobs: Vec<Job>,
 }
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SavedClip {
+    Replay,
+    Highlight,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
@@ -80,6 +87,10 @@ pub struct Item {
     pub file_identity: Option<String>,
     #[serde(default)]
     pub recording: bool,
+    // Assigned by capture/export only. An imported file with the same name
+    // must never gain permission for automatic cleanup after a manual share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_clip: Option<SavedClip>,
     #[serde(default)]
     pub share_original: Option<bool>,
     #[serde(default)]
@@ -88,6 +99,15 @@ pub struct Item {
     pub bookmarks: Vec<f64>,
 }
 impl Item {
+    pub fn capture_kind(&self) -> Option<&'static str> {
+        match (self.recording, self.saved_clip) {
+            (true, None) => Some("recording"),
+            (false, Some(SavedClip::Replay)) => Some("replay"),
+            (false, Some(SavedClip::Highlight)) => Some("highlight"),
+            _ => None,
+        }
+    }
+
     pub fn view(&self, scope: &str) -> Value {
         let share = self
             .share
@@ -95,7 +115,8 @@ impl Item {
             .filter(|(who, _)| who == scope)
             .map(|(_, f)| f);
         json!({"id":self.id,"location":self.file.parent(),"name":self.name,"type":self.kind,"favorite":self.favorite,"share":share,
-        "size":self.size,"created":self.created,"duration":self.duration,"game":self.game,"bookmarks":self.bookmarks,"recording":self.recording})
+        "size":self.size,"created":self.created,"duration":self.duration,"game":self.game,"bookmarks":self.bookmarks,
+        "recording":self.recording,"captureKind":self.capture_kind()})
     }
 }
 #[derive(PartialEq)]
@@ -214,7 +235,7 @@ impl State {
                     .and_then(crate::capture::game_from_name).unwrap_or_default().into();
             }
             if let Some((scope, remote)) = &item.share {
-                if !scope.is_empty() && !remote.id.is_empty() && !remote.pending && !item.game.is_empty() {
+                if !scope.is_empty() && !remote.id.is_empty() && !remote.pending && !remote.processing && !item.game.is_empty() {
                     self.cloud_games.entry(scope.clone()).or_default().entry(remote.id.clone())
                         .or_insert_with(|| item.game.clone());
                 }
@@ -247,7 +268,7 @@ impl State {
             if let Some(item) = linked.next() {
                 ensure!(linked.next().is_none(), "Multiple local files reference this upload. Check Library.");
                 let (_, r) = item.share.as_ref().unwrap();
-                ensure!(!r.pending && r.kind.starts_with("video/"), "Upload not confirmed as a video.");
+                ensure!(!r.pending && !r.processing && r.kind.starts_with("video/"), "Upload not confirmed as a video.");
                 let mut receipts = self.jobs.iter().filter(|j| j.scope == scope
                     && j.remote.as_ref().is_some_and(|r| r.id == *key));
                 let receipt = receipts.next();
@@ -323,12 +344,13 @@ impl Item {
     }
 }
 
-pub struct Sample {
-    pub file: Temp,
-    pub item: String,
-    pub options: Options,
-    pub output: crate::media::Output,
-    pub proxy: bool,
+// An optional compatibility copy belongs only to its player. It can never
+// substitute for the user's export, which always uses the source and edits.
+pub(crate) struct Playback {
+    key: String,
+    item: String,
+    cancel: Cancel,
+    file: Option<Arc<Temp>>,
 }
 pub struct Core {
     pub data: Mutex<State>,
@@ -346,10 +368,8 @@ pub struct Core {
     pub pumping: AtomicBool,
     pub capture: Mutex<Option<Capture>>,
     pub(crate) replay_save: Mutex<()>,
-    pub preview: Mutex<Option<Cancel>>,
-    waves: Mutex<HashMap<String, Cancel>>,
-    pub samples: Mutex<HashMap<String, Sample>>,
-    pub prepared: Mutex<HashMap<String, Sample>>,
+    pub(crate) playback: Mutex<Option<Playback>>,
+    audio_reads: Mutex<HashMap<String, Cancel>>,
     pub saving: Mutex<()>,
     pub thumbs: Mutex<()>,
     pub ticker: Mutex<HashMap<PathBuf, (u64, u64)>>,
@@ -413,13 +433,13 @@ fn shortcut(value: &Value) -> Option<String> {
     Some(parts.join("+"))
 }
 
-fn wave_key(key: &str) -> Result<&str> {
+fn audio_key(key: &str) -> Result<&str> {
     ensure!(
         (1..=96).contains(&key.len())
             && key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-        "Invalid waveform key."
+        "Invalid audio request key."
     );
     Ok(key)
 }
@@ -429,9 +449,9 @@ fn defaults() -> Value {
        "autoUpdate":true,"notify":true,"replaySound":true,"replayHud":true,"hover":true,"copy":"normal","context":false,"watch":"","local":false,"preset":"discord","encoder":"auto",
        "startReplayKey":"Ctrl+Shift+F8","recordKey":"Ctrl+Shift+F9","replayKey":"Ctrl+Shift+F10","replay15Key":"","replay30Key":"","replay60Key":"","bookmarkKey":"",
        "libraryKey":"Ctrl+Shift+L","pasteKey":"Ctrl+Shift+U",
-       "autoUpload":true,"removeAfterUpload":true,
+       "autoUpload":false,"removeAfterUpload":true,
        "autoReplay":{"enabled":false,"mode":"game","games":[],"sound":true,"mic":true},
-       "profiles":[],"capture":{"height":1080,"fps":60,"mbps":14,"seconds":30,"system":true,"mic":true,"game":"","cursor":true,"encoder":"auto","gameOnly":false}})
+       "profiles":[],"capture":{"height":1080,"fps":60,"mbps":14,"seconds":30,"system":true,"mic":true,"extraAudio":[],"game":"","cursor":true,"encoder":"auto","gameOnly":false}})
 }
 impl Core {
     pub fn new(home: PathBuf, videos: PathBuf, tools: Tools, event: Events) -> Result<Arc<Self>> {
@@ -465,6 +485,14 @@ impl Core {
                     if let Some(saved) = v.as_object() {
                         let capture = prefs["capture"].as_object_mut().unwrap();
                         for (key, value) in saved {
+                            if key == "extraAudio" {
+                                if serde_json::from_value::<Vec<crate::capture::AudioDevice>>(value.clone())
+                                    .is_ok_and(|extras| crate::capture::validate_extra_audio(&extras).is_ok())
+                                {
+                                    capture.insert(key.clone(), value.clone());
+                                }
+                                continue;
+                            }
                             capture.insert(key.clone(), value.clone());
                         }
                     }
@@ -473,7 +501,10 @@ impl Core {
                     || (k == "startReplayKey" && !v.is_string())
                 {
                     continue;
-                } else if matches!(k.as_str(), "autoUpload" | "removeAfterUpload") {
+                } else if k == "autoUpload" {
+                    // Older versions defaulted this on. Never revive that choice.
+                    continue;
+                } else if k == "removeAfterUpload" {
                     prefs[k] = json!(v.as_bool().unwrap_or(false));
                 } else if prefs.get(k).is_some() {
                     prefs[k] = v.clone()
@@ -544,10 +575,8 @@ impl Core {
             pumping: AtomicBool::new(false),
             capture: Mutex::new(None),
             replay_save: Default::default(),
-            preview: Default::default(),
-            waves: Default::default(),
-            samples: Default::default(),
-            prepared: Default::default(),
+            playback: Default::default(),
+            audio_reads: Default::default(),
             saving: Default::default(),
             thumbs: Default::default(),
             ticker: Default::default(),
@@ -607,7 +636,6 @@ impl Core {
         let capture = self.capture.lock().as_ref().map(|c| c.status());
         let state = self.data.lock();
         json!({"settings":state.settings,"library":state.library_view(),"jobs":state.job_view(),"user":state.user,
-       "unboundClips":state.jobs.iter().filter(|j| unsent_clip(j) && j.scope.is_empty()).count(),
        "clips":self.clips,"exportsFolder":self.exports,"platform":if cfg!(windows){"win32"}else{"test"},
        "installedBuild":cfg!(all(windows, feature = "installed")),
        "sessionOnly":state.user.is_some()&&state.secret.is_empty(),"version":env!("CARGO_PKG_VERSION"),"capture":capture,
@@ -618,7 +646,7 @@ impl Core {
         (self.event)("library", json!(items))
     }
     pub fn ingest(&self, files: Vec<PathBuf>, watched: bool, game: &str) -> Result<Vec<Value>> {
-        self.ingest_inner(files, watched, game, None)
+        self.ingest_inner(files, watched, game, None, None)
     }
     pub fn ingest_recording(
         &self,
@@ -630,15 +658,22 @@ impl Core {
         bookmarks.sort_unstable_by(f64::total_cmp);
         bookmarks.dedup();
         bookmarks.truncate(200);
-        self.ingest_inner(vec![file], false, game, Some(bookmarks))?;
+        self.ingest_inner(vec![file], false, game, Some(bookmarks), None)?;
         Ok(())
     }
+    pub(crate) fn ingest_clip(&self, file: &Path, game: &str, kind: SavedClip) -> Result<()> {
+        let added = self.ingest_inner(vec![file.to_owned()], false, game, None, Some(kind))?;
+        ensure!(!added.is_empty(), "Couldn't add the clip to On this PC.");
+        Ok(())
+    }
+
     fn ingest_inner(
         &self,
         files: Vec<PathBuf>,
         watched: bool,
         game: &str,
         bookmarks: Option<Vec<f64>>,
+        saved: Option<SavedClip>,
     ) -> Result<Vec<Value>> {
         let mut added = Vec::new();
         for file in files {
@@ -677,6 +712,14 @@ impl Core {
                 && file.parent() == Some(self.clips.as_path())
                 && kind == "video/mp4";
             let recording = recording_call && file_identity.is_some();
+            let saved_clip = saved.filter(|source| {
+                let folder = match source {
+                    SavedClip::Replay => &self.clips,
+                    SavedClip::Highlight => &self.exports,
+                };
+                !watched && !recording_call && kind == "video/mp4"
+                    && file.parent() == Some(folder.as_path()) && file_identity.is_some()
+            });
             let mut state = self.data.lock();
             if watched && state.hidden.get(&file) == Some(&created) {
                 continue;
@@ -701,6 +744,7 @@ impl Core {
                         }
                         state.library[n].bookmarks = marks.clone();
                         state.library[n].recording = recording;
+                        state.library[n].saved_clip = None;
                         state.hidden.remove(&file);
                         added.push(state.library[n].view(&scope));
                         continue;
@@ -724,6 +768,7 @@ impl Core {
                 share: None,
                 file_identity,
                 recording,
+                saved_clip,
                 share_original: None,
                 duration: None,
                 bookmarks: Vec::new(),
@@ -732,25 +777,28 @@ impl Core {
                 item.bookmarks = marks.clone();
             }
             if let Some(n) = state.library.iter().position(|v| v.file == file) {
-                let existing = &state.library[n];
+                let existing = &mut state.library[n];
                 let same_identity = matches!((&existing.file_identity, &item.file_identity),
                     (Some(a), Some(b)) if a == b);
                 if existing.created == created && existing.size == m.len()
                     && !matches!((&existing.file_identity, &item.file_identity),
                         (Some(a), Some(b)) if a != b)
-                    && (!existing.recording || same_identity)
+                    && (existing.capture_kind().is_none() && saved_clip.is_none() || same_identity)
                 {
                     if !watched {
                         // The scanner may have indexed the output between the
                         // final rename and ingestion by the capture/export job.
                         if !game.is_empty() {
-                            state.library[n].game = game.into();
+                            existing.game = game.into();
+                        }
+                        if saved_clip.is_some() && !existing.recording {
+                            existing.saved_clip = saved_clip;
                         }
                         added.push(state.library[n].view(&scope))
                     }
                     continue;
                 }
-                if !existing.recording {
+                if existing.capture_kind().is_none() {
                     item.favorite = existing.favorite;
                     if item.game.is_empty() {
                         item.game = existing.game.clone()
@@ -866,9 +914,6 @@ impl Core {
                     }
                 }
                 app.capture_tick();
-                if i % 2 == 0 {
-                    app.resume_clip_uploads();
-                }
                 i += 1;
                 drop(app);
                 thread::sleep(Duration::from_secs(1));
@@ -925,6 +970,15 @@ impl Core {
         if let Some(policy) = v.get("autoReplay") {
             auto_policy(policy)?;
         }
+        if let Some(capture) = v.get("capture") {
+            if capture.is_object() {
+                if let Some(raw) = capture.get("extraAudio") {
+                    let extras: Vec<crate::capture::AudioDevice> = serde_json::from_value(raw.clone())
+                        .context("Invalid extra audio devices.")?;
+                    crate::capture::validate_extra_audio(&extras)?;
+                }
+            }
+        }
         let _g = self.config_lock.lock();
         #[cfg(windows)]
         if let Some(enable) = v["context"].as_bool() {
@@ -938,27 +992,34 @@ impl Core {
             let mut state = self.data.lock();
             let previous = state.settings.clone();
             for (k, value) in v.as_object().context("Invalid settings.")? {
-                if k == "server" || k == "cdn" {
+                if matches!(k.as_str(), "server" | "cdn" | "autoUpload") {
                     continue;
                 }
                 let Some(old) = state.settings.get_mut(k) else {
                     continue;
                 };
                 if std::mem::discriminant(old) == std::mem::discriminant(value) {
-                    *old = value.clone()
+                    if k == "capture"
+                        && value.as_object().is_some_and(|capture| !capture.contains_key("extraAudio"))
+                    {
+                        let mut capture = value.clone();
+                        capture["extraAudio"] = old
+                            .get("extraAudio")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        *old = capture;
+                    } else {
+                        *old = value.clone()
+                    }
                 }
             }
-            let disabled = state.settings["autoUpload"] != true;
+            // A disabled cleanup preference also revokes pending grants. Enabling
+            // it again never grants deletion retroactively.
             let keep = state.settings["removeAfterUpload"] != true;
-            let previous_jobs = (disabled || keep).then(|| state.jobs.clone());
-            if disabled || keep {
-                for j in state.jobs.iter_mut().filter(|j| j.automatic && !j.finished()) {
-                    // Once the user opts to keep a pending file, a later change
-                    // of defaults must not retroactively grant deletion rights.
+            let previous_jobs = keep.then(|| state.jobs.clone());
+            if keep {
+                for j in state.jobs.iter_mut().filter(|j| !j.finished()) {
                     j.remove_after_upload = false;
-                    if disabled && unsent_clip(j) {
-                        j.stage = "Canceled".into();
-                    }
                 }
             }
             if let Err(error) = serde_json::to_vec(&*state)
@@ -971,69 +1032,58 @@ impl Core {
                 }
                 return Err(error);
             }
-            if disabled {
-                let workers = self.workers.lock();
-                for j in state.jobs.iter().filter(|j| j.automatic && !j.finished()) {
-                    if let Some(cancel) = workers.get(&j.id) {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
             state.settings["chunk"].as_u64().unwrap_or(8).clamp(1, 64)
         };
         if let Some(api) = self.api.lock().as_mut() {
             api.chunk = chunk * crate::media::MIB
         }
-        if v.get("autoUpload").is_some() || v.get("removeAfterUpload").is_some() {
+        if v.get("removeAfterUpload").is_some() {
             self.job_event();
         }
         (self.event)("preferences", Value::Null);
         Ok(())
     }
-    pub fn drop_preview(&self) {
-        self.clear_preview(false)
-    }
-    fn clear_preview(&self, keep_proxy: bool) {
-        if let Some(cancel) = self.preview.lock().take() {
-            cancel.store(true, Ordering::Relaxed)
+    pub fn drop_playback(&self, key: Option<&str>) {
+        let mut slot = self.playback.lock();
+        if let Some(active) = slot.take_if(|p| key.is_none_or(|k| p.key == k)) {
+            active.cancel.store(true, Ordering::Relaxed);
         }
-        self.samples
-            .lock()
-            .retain(|_, sample| keep_proxy && sample.proxy);
     }
-    pub fn preview_file(&self, v: &Value) -> Result<Value> {
-        let proxy = v["proxy"] == true;
-        self.clear_preview(!proxy);
-        let cancel = Cancel::default();
-        *self.preview.lock() = Some(cancel.clone());
+
+    fn prepare_playback(&self, v: &Value) -> Result<Value> {
+        let key = audio_key(text(v, "key")?)?;
         let (item, _lease) = self.edit_source(text(v, "id")?)?;
-        let opt: Options = serde_json::from_value(v["options"].clone())?;
-        let info = self.tools.probe(&item.file, &cancel)?;
-        if info.plan(&opt)?.copy {
-            return Ok(json!({"src":format!("/media/local/{}",item.id),"bytes":info.size}));
+        ensure!(item.kind.starts_with("video/"), "Choose a video.");
+        let cancel = Cancel::default();
+        if let Some(old) = self.playback.lock().replace(Playback {
+            key: key.to_owned(),
+            item: item.id,
+            cancel: cancel.clone(),
+            file: None,
+        }) {
+            old.cancel.store(true, Ordering::Relaxed);
         }
-        let key = uid();
-        let path = self.cache.join(format!("preview-{key}.mp4"));
-        let result = self.tools.render(&item.file, &path, &opt, &cancel, |p| {
-            (self.event)("previewProgress", json!(p))
-        })?;
-        let mut samples = self.samples.lock();
-        if cancel.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(path);
-            bail!("Canceled")
+        let options = Options {
+            preset: "compact".into(),
+            local: true,
+            force: true,
+            encoder: "auto".into(),
+            ..Default::default()
+        };
+        let file = Temp(self.cache.join(format!("preview-{}.mp4", uid())));
+        let result = self.tools.render(&item.file, &file.0, &options, &cancel, |p| {
+            (self.event)("playbackProgress", json!({"key":key, "progress":p}))
+        });
+        let mut slot = self.playback.lock();
+        let current = slot.as_mut()
+            .filter(|p| Arc::ptr_eq(&p.cancel, &cancel))
+            .context("Playback closed.")?;
+        if let Err(e) = result {
+            *slot = None;
+            return Err(e);
         }
-        let bytes = result.bytes;
-        samples.insert(
-            key.clone(),
-            Sample {
-                file: Temp(path),
-                item: item.id,
-                options: opt,
-                output: result,
-                proxy,
-            },
-        );
-        Ok(json!({"src":format!("/media/preview/{key}"),"bytes":bytes,"key":key}))
+        current.file = Some(Arc::new(file));
+        Ok(json!({"src":format!("/media/playback/{key}")}))
     }
     fn delete_remote(&self, api: &Api, row: &Value, id: &str, video: bool) -> Result<DeleteRemote> {
         let state = self.data.lock();
@@ -1171,7 +1221,7 @@ impl Core {
             let file = if remove_remote && targets.compare_bytes {
                 let (_, remote) = item.share.as_ref().context("Missing upload receipt.")?;
                 api.as_ref().context("Reconnect Zipline.")?
-                    .verify_saved_clip(remote, &item.file, &Cancel::default(), crate::api::ClipCheck::Original)
+                    .verify_saved_clip(remote, &item.file, &Cancel::default())
                     .context("Cannot verify that the older upload matches this video. Both copies kept.")?
             } else {
                 crate::api::pin_clip(&item.file)
@@ -1241,7 +1291,9 @@ impl Core {
                             j.local_removed = true;
                         }
                     }
-                    self.samples.lock().retain(|_, sample| sample.item != item.id);
+                    if let Some(active) = self.playback.lock().take_if(|p| p.item == item.id) {
+                        active.cancel.store(true, Ordering::Relaxed);
+                    }
                     if item.id.len() == 32 && item.id.bytes().all(|b| b.is_ascii_hexdigit()) {
                         let _ = fs::remove_file(self.cache.join(format!("{}.jpg", item.id)));
                     }
@@ -1263,7 +1315,6 @@ impl Core {
             "model" => Ok(self.model()),
             "connect" => {
                 self.connect(&v)?;
-                self.resume_clip_uploads();
                 Ok(self.model())
             }
             "disconnect" => {
@@ -1404,32 +1455,15 @@ impl Core {
             }
             "waveform" => {
                 let source = text(&v, "id")?;
-                ensure!(!source.contains(['\\', '/']), "Bad ID");
-                let key = wave_key(text(&v, "key")?)?;
                 let index = v["index"].as_u64().context("Missing index")?;
-                let (item, _lease) = self.edit_source(source)?;
-                ensure!(item.kind.starts_with("video/"), "Choose a video.");
-                let cancel = Cancel::default();
-                {
-                    let mut waves = self.waves.lock();
-                    ensure!(!self.closing.load(Ordering::Acquire), "App is closing.");
-                    ensure!(!waves.contains_key(key), "Waveform request already running.");
-                    waves.insert(key.to_owned(), cancel.clone());
-                }
-                let result = self.tools.waveform(&item.file, index, &cancel);
-                let mut waves = self.waves.lock();
-                if waves
-                    .get(key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
-                {
-                    waves.remove(key);
-                }
-                drop(waves);
-                Ok(json!(result?))
+                let peaks = self.read_audio(source, text(&v, "key")?, |file, cancel| {
+                    self.tools.waveform(file, index, cancel)
+                })?;
+                Ok(json!(peaks))
             }
-            "cancelWaveform" => {
-                let key = wave_key(id)?;
-                let cancel = self.waves.lock().get(key).cloned();
+            "cancelWaveform" | "cancelMonitor" => {
+                let key = audio_key(id)?;
+                let cancel = self.audio_reads.lock().get(key).cloned();
                 if let Some(cancel) = cancel {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -1440,13 +1474,9 @@ impl Core {
             #[cfg(not(windows))]
             "audioDevices" => Ok(json!({"inputs":[], "outputs":[]})),
             "encoders" => Ok(json!(self.tools.encoders())),
-            "preview" => self.preview_file(&v),
-            "dropPreview" => {
-                if v["keepProxy"] == true {
-                    self.clear_preview(true)
-                } else {
-                    self.drop_preview()
-                }
+            "preparePlayback" => self.prepare_playback(&v),
+            "dropPlayback" => {
+                self.drop_playback(Some(audio_key(id)?));
                 Ok(Value::Null)
             }
             "queue" | "exportHighlights" | "job" => {
@@ -1476,7 +1506,7 @@ impl Core {
         }
     }
 }
-// Only pre-transfer stages are safe to resume without a manual review.
+// Recognize pre-transfer jobs from older installations only to retire them safely.
 fn unsent_clip(j: &Job) -> bool {
     j.automatic
         && !j.library_id.is_empty()
@@ -1490,27 +1520,17 @@ fn unsent_clip(j: &Job) -> bool {
 
 impl State {
     fn recover_jobs(&mut self) {
-        let scope = self.scope();
         for j in &mut self.jobs {
             if j.finished() {
                 continue;
             }
-            if unsent_clip(j)
-                && (!j.scope.is_empty()
-                    || (self.last_scope.is_empty() && j.stage == "Waiting for account"))
-            {
-                if self.settings["autoUpload"] != true {
+            if j.automatic {
+                j.remove_after_upload = false;
+                if unsent_clip(j) {
                     j.stage = "Canceled".into();
-                    j.remove_after_upload = false;
-                } else {
-                    if self.settings["removeAfterUpload"] != true {
-                        j.remove_after_upload = false;
-                    }
-                    if scope.is_empty() || j.scope != scope || j.stage == "Queued" {
-                        j.stage = "Waiting for account".into();
-                    }
+                    j.error.clear();
+                    continue;
                 }
-                continue;
             }
             j.stage = "Interrupted".into();
             j.error = if j.highlight.is_some() {
@@ -1523,23 +1543,10 @@ impl State {
 
     fn switch_upload_account(&mut self) -> Result<()> {
         ensure!(
-            !self.jobs.iter().any(|j| !j.finished() && !j.options.export_only && !unsent_clip(j)),
+            !self.jobs.iter().any(|j| !j.finished() && !j.options.export_only),
             "Finish or cancel transfers before changing accounts."
         );
         let scope = self.scope();
-        for j in self.jobs.iter_mut().filter(|j| unsent_clip(j)) {
-            // Only explicit first login can claim clips saved without an account.
-            if !scope.is_empty()
-                && self.last_scope.is_empty()
-                && j.scope.is_empty()
-                && j.stage == "Waiting for account"
-            {
-                j.scope = scope.clone();
-            }
-            if scope.is_empty() || j.scope != scope {
-                j.stage = "Waiting for account".into();
-            }
-        }
         if !scope.is_empty() {
             self.last_scope = scope;
         }
@@ -1578,12 +1585,57 @@ pub struct MediaResponse {
     pub body: Vec<u8>,
 }
 impl Core {
+    fn read_audio(
+        &self,
+        id: &str,
+        key: &str,
+        read: impl FnOnce(&Path, &Cancel) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        ensure!(!id.is_empty() && !id.contains(['\\', '/']), "Bad ID");
+        let key = audio_key(key)?;
+        let (item, _lease) = self.edit_source(id)?;
+        ensure!(item.kind.starts_with("video/"), "Choose a video.");
+        let cancel = Cancel::default();
+        {
+            let mut reads = self.audio_reads.lock();
+            ensure!(!self.closing.load(Ordering::Acquire), "App is closing.");
+            ensure!(!reads.contains_key(key), "Audio request already running.");
+            reads.insert(key.to_owned(), cancel.clone());
+        }
+        let result = read(&item.file, &cancel);
+        self.audio_reads.lock().remove(key);
+        result
+    }
+
+    fn monitor(&self, route: &str) -> Result<MediaResponse> {
+        let mut parts = route.split('/');
+        let mut next = || parts.next().context("Missing audio parameter");
+        let id = next()?;
+        let key = next()?;
+        let start = next()?.parse()?;
+        let seconds = next()?.parse()?;
+        let tracks = next()?.parse()?;
+        ensure!(parts.next().is_none(), "Bad audio request.");
+        let body = self.read_audio(id, key, |file, cancel| {
+            self.tools.monitor_audio(file, start, seconds, tracks, cancel)
+        })?;
+        Ok(MediaResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body,
+        })
+    }
+
     pub fn serve(&self, route: &str, range: Option<&str>) -> Result<MediaResponse> {
         let (kind, id) = route
             .strip_prefix("/media/")
             .context("Missing stream")?
             .split_once('/')
             .context("Missing ID")?;
+        if kind == "mix" {
+            ensure!(range.is_none(), "Audio windows do not support byte ranges.");
+            return self.monitor(id);
+        }
         ensure!(!id.is_empty() && !id.contains(['\\', '/']), "Bad ID");
         if kind == "cloud" || kind == "cover" {
             let f = self.remote(id)?;
@@ -1627,14 +1679,13 @@ impl Core {
                 let (item, lease) = self.edit_source(id)?;
                 (item.file, lease)
             }
-            "preview" => (
-                self.samples
-                    .lock()
-                    .get(id)
-                    .map(|s| s.file.0.clone())
-                    .context("Preview closed")?,
-                None,
-            ),
+            "playback" => {
+                let file = self.playback.lock().as_ref()
+                    .filter(|p| p.key == id)
+                    .and_then(|p| p.file.clone())
+                    .context("Playback closed.")?;
+                (file.0.clone(), Some(file))
+            }
             "thumb" => {
                 let item = self.local(id)?;
                 ensure!(is_media(&item.kind), "Not a media file.");
@@ -1737,6 +1788,85 @@ mod tests {
             Arc::new(|_, _| {}),
         )
     }
+
+    fn video_with_audio(dir: &Path, tracks: usize) -> Result<PathBuf> {
+        let file = dir.join(format!("{tracks}-tracks.mp4"));
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        let mut command = tools.ffmpeg();
+        command.args([
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=1",
+        ]);
+        for track in 0..tracks {
+            command.args(["-f", "lavfi", "-i"]).arg(format!(
+                "sine=frequency={}:duration=1:sample_rate=48000",
+                300 + track * 200
+            ));
+        }
+        command.args(["-map", "0:v"]);
+        for track in 0..tracks {
+            command.arg("-map").arg(format!("{}:a", track + 1));
+        }
+        command
+            .args([
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-n",
+            ])
+            .arg(&file);
+        crate::media::run(command, 60, &cancel, |_| {})?;
+        Ok(file)
+    }
+
+    #[test]
+    fn live_audio_uses_local_video_and_bounded_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = app(dir.path())?;
+        let video = video_with_audio(dir.path(), 2)?;
+        let added = core.ingest(vec![video], false, "")?;
+        let id = added[0]["id"].as_str().unwrap();
+        let route = format!("/media/mix/{id}/test-1/0/1/2");
+        let pcm = core.serve(&route, None)?;
+        assert_eq!(pcm.status, 200);
+        assert_eq!(pcm.body.len(), 2 * 48000 * 4);
+        assert!(pcm.body.iter().any(|b| *b != 0));
+        assert!(core.audio_reads.lock().is_empty());
+        assert!(core.playback.lock().is_none());
+        assert!(core.serve(&route, Some("bytes=0-10")).is_err());
+        for path in ["missing/test/0/1/2", "../test/0/1/2", "id/test/0/1/2/x"] {
+            assert!(core.serve(&format!("/media/mix/{path}"), None).is_err());
+        }
+        for args in ["test/-1/1/2", "test/0/99/2", "test/0/4/0", "test/0/4/999",
+                     "test/0/4/2/0", "a.b/0/1/2", "test/0/1/3"] {
+            assert!(core.serve(&format!("/media/mix/{id}/{args}"), None).is_err());
+        }
+        assert!(core.audio_reads.lock().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_copy_is_scoped_to_its_player() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = app(dir.path())?;
+        let file = video_with_audio(dir.path(), 2)?;
+        let original = fs::read(&file)?;
+        let added = core.ingest(vec![file.clone()], false, "")?;
+        let id = added[0]["id"].as_str().unwrap();
+        let reply = core.prepare_playback(&json!({"id":id, "key":"player-2"}))?;
+        let src = reply["src"].as_str().unwrap();
+        assert_eq!(src, "/media/playback/player-2");
+        assert!(core.serve("/media/playback/player-1", None).is_err());
+        core.drop_playback(Some("player-1"));
+        assert!(!core.serve(src, None)?.body.is_empty());
+        let path = core.playback.lock().as_ref().unwrap().file.as_ref().unwrap().0.clone();
+        let info = core.tools.probe(&path, &Cancel::default())?;
+        assert_eq!(info.video, "h264");
+        assert_eq!(info.audio.len(), 1);
+        core.drop_playback(Some("player-2"));
+        assert!(core.serve(src, None).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(file)?, original);
+        Ok(())
+    }
+
     #[test]
     fn automatic_replay_is_opt_in_and_separate_from_manual_settings() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -1789,6 +1919,101 @@ mod tests {
         let restored = app(d.path())?;
         assert_eq!(restored.data.lock().settings["capture"]["mic"], json!(false));
         assert_eq!(restored.data.lock().settings["autoReplay"]["mic"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn extra_audio_defaults_and_legacy_values_are_validated() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        assert_eq!(core.data.lock().settings["capture"]["extraAudio"], json!([]));
+        drop(core);
+
+        let library = d.path().join("data").join("library.json");
+        let valid = json!([{"kind":"input","name":"Aux Mic"}]);
+        fs::write(
+            &library,
+            serde_json::to_vec(&json!({"settings":{"capture":{"extraAudio":valid.clone()}}}))?,
+        )?;
+        let core = app(d.path())?;
+        assert_eq!(core.data.lock().settings["capture"]["extraAudio"], valid);
+        drop(core);
+
+        fs::write(
+            &library,
+            serde_json::to_vec(&json!({"settings":{"capture":{"extraAudio":[
+                {"kind":"input","name":"Aux Mic"},
+                {"kind":"input","name":"Aux Mic"}
+            ]}}}))?,
+        )?;
+        let core = app(d.path())?;
+        assert_eq!(core.data.lock().settings["capture"]["extraAudio"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn extra_audio_persists_and_partial_capture_updates_preserve_it() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let extras = json!([
+            {"kind":"input","name":"Aux Mic"},
+            {"kind":"output","name":"Aux Mix"}
+        ]);
+        let mut capture = core.data.lock().settings["capture"].clone();
+        capture["extraAudio"] = extras.clone();
+        core.update_settings(&json!({"capture":capture}))?;
+        drop(core);
+
+        let core = app(d.path())?;
+        assert_eq!(core.data.lock().settings["capture"]["extraAudio"], extras);
+        let mut partial = core.data.lock().settings["capture"].clone();
+        partial.as_object_mut().unwrap().remove("extraAudio");
+        partial["mic"] = json!(false);
+        core.update_settings(&json!({"capture":partial}))?;
+        assert_eq!(core.data.lock().settings["capture"]["extraAudio"], extras);
+        assert_eq!(core.data.lock().settings["capture"]["mic"], json!(false));
+        drop(core);
+
+        let restored = app(d.path())?;
+        assert_eq!(restored.data.lock().settings["capture"]["extraAudio"], extras);
+        assert_eq!(restored.data.lock().settings["capture"]["mic"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_extra_audio_is_rejected_without_mutating_state_or_disk() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let mut capture = core.data.lock().settings["capture"].clone();
+        capture["extraAudio"] = json!([{"kind":"input","name":"Aux Mic"}]);
+        core.update_settings(&json!({"capture":capture}))?;
+        let before = core.data.lock().settings.clone();
+        let disk = fs::read(core.home.join("library.json"))?;
+        let too_many = (0..7)
+            .map(|index| json!({"kind":"input","name":format!("Mic {index}")}))
+            .collect::<Vec<_>>();
+
+        for raw in [
+            json!(null),
+            json!({"kind":"input","name":"Aux Mic"}),
+            json!([{"kind":"input"}]),
+            json!([{"kind":"other","name":"Aux Mic"}]),
+            json!([{"kind":"input","name":""}]),
+            json!([
+                {"kind":"input","name":"Aux Mic"},
+                {"kind":"input","name":"Aux Mic"}
+            ]),
+            json!(too_many),
+        ] {
+            assert!(core
+                .update_settings(&json!({
+                    "notify":false,
+                    "capture":{"mic":false,"extraAudio":raw}
+                }))
+                .is_err());
+            assert_eq!(core.data.lock().settings, before);
+            assert_eq!(fs::read(core.home.join("library.json"))?, disk);
+        }
         Ok(())
     }
 
@@ -1871,7 +2096,7 @@ mod tests {
         let id = s.library[0].id.clone();
         let remote = Remote {
             id: "abc".into(), name: "Session.mp4".into(), size: 6,
-            kind: "video/mp4".into(), raw: String::new(), url: String::new(), pending: false,
+            kind: "video/mp4".into(), raw: String::new(), url: String::new(), pending: false, processing: false,
             video_receipt: None,
         };
         let row = json!({"id":"r-abc","remoteId":"abc","type":"video/mp4","name":"Session.mp4"});
@@ -2162,7 +2387,7 @@ mod tests {
         let mut data = core.data.lock();
         data.library[0].share = Some(("https://example.test|owner".into(), Remote {
             id: "abc".into(), name: "Session.mp4".into(), kind: "video/mp4".into(),
-            size: 6, pending: false, url: String::new(), raw: String::new(),
+            size: 6, pending: false, processing: false, url: String::new(), raw: String::new(),
             video_receipt: None,
         }));
         data.user = Some(Account { id: "owner".into(), name: "Player".into() });
@@ -2288,38 +2513,33 @@ mod tests {
     }
 
     #[test]
-    fn only_first_login_can_claim_unbound_clips() -> Result<()> {
+    fn signing_in_never_claims_old_waiting_clips() -> Result<()> {
         let mut state = State {
             settings: defaults(),
             jobs: vec![pending_clip("Waiting for account", "")],
             ..Default::default()
         };
+        state.recover_jobs();
         state.settings["server"] = json!("https://first.example");
         state.user = Some(Account { id: "same-id".into(), name: "First".into() });
         state.switch_upload_account()?;
-        let first = state.scope();
-        assert_eq!(state.jobs[0].scope, first);
-        state.jobs[0].stage = "Queued".into();
-        state.user = None;
-        state.switch_upload_account()?;
-        assert_eq!(state.last_scope, first);
-        assert_eq!(state.jobs[0].stage, "Waiting for account");
         state.settings["server"] = json!("https://other.example");
-        state.user = Some(Account { id: "same-id".into(), name: "Other".into() });
         state.switch_upload_account()?;
-        assert_ne!(state.last_scope, first);
-        assert_eq!(state.jobs[0].scope, first);
+        assert!(state.jobs[0].scope.is_empty());
+        assert_eq!(state.jobs[0].stage, "Canceled");
+        assert!(!state.jobs[0].remove_after_upload);
         state.jobs[0].stage = "Preparing".into();
         assert!(state.switch_upload_account().is_err());
         Ok(())
     }
 
     #[test]
-    fn only_known_unsent_automatic_jobs_survive_restart() -> Result<()> {
+    fn old_automatic_jobs_never_resume_after_restart() -> Result<()> {
         let d = tempfile::tempdir()?;
         let original = app(d.path())?;
         {
             let mut s = original.data.lock();
+            s.settings["autoUpload"] = json!(true);
             s.settings["server"] = json!("https://saved.example");
             s.user = Some(Account { id: "old".into(), name: "Old".into() });
             let scope = s.scope();
@@ -2338,16 +2558,16 @@ mod tests {
         let state = restored.data.lock();
         assert_eq!(state.last_scope, "https://saved.example|old");
         assert!(state.user.is_none());
-        for j in &state.jobs[..2] {
-            assert_eq!(j.stage, "Waiting for account");
-            assert_eq!(j.scope, state.last_scope);
+        assert_eq!(state.settings["autoUpload"], false);
+        for (i, j) in state.jobs.iter().enumerate() {
+            assert_eq!(j.stage, if matches!(i, 0 | 1 | 4) { "Canceled" } else { "Interrupted" });
+            assert!(!j.remove_after_upload);
         }
-        assert!(state.jobs[2..].iter().all(|j| j.stage == "Interrupted"));
         Ok(())
     }
 
     #[test]
-    fn disabling_upload_cancels_waiting_jobs_and_keeps_local_files() -> Result<()> {
+    fn stale_preferences_cannot_reenable_upload_or_remove_a_waiting_file() -> Result<()> {
         let d = tempfile::tempdir()?;
         let core = app(d.path())?;
         let file = core.clips.join("synthetic.mp4");
@@ -2356,18 +2576,15 @@ mod tests {
         let id = items[0]["id"].clone();
         assert!(core.data.lock().jobs.is_empty());
         core.data.lock().jobs.push(Job {
+            id: "legacy".into(),
             library_id: id.as_str().unwrap().into(),
             ..pending_clip("Waiting for account", "")
         });
-        assert_eq!(core.model()["unboundClips"], 1);
-        assert!(core.handle("remove", id.clone()).is_err());
-        core.update_settings(&json!({"removeAfterUpload":false}))?;
-        core.update_settings(&json!({"removeAfterUpload":true}))?;
-        assert!(!core.data.lock().jobs[0].remove_after_upload);
-        core.update_settings(&json!({"autoUpload":false}))?;
+        core.save()?;
         let restored = app(d.path())?;
+        restored.update_settings(&json!({"autoUpload":true}))?;
         assert_eq!(restored.model()["settings"]["autoUpload"], false);
-        assert_eq!(restored.model()["unboundClips"], 0);
+        assert!(restored.job_action(&json!({"id":"legacy","action":"retry"})).is_err());
         assert_eq!(restored.data.lock().jobs[0].stage, "Canceled");
         assert!(restored.handle("remove", id).is_err());
         assert_eq!(fs::read(file)?, b"synthetic");
@@ -2487,7 +2704,7 @@ mod tests {
         assert_eq!(settings["cdn"], json!("https://cdn.saved.example"));
         assert_eq!(settings["recordKey"], json!("Ctrl+Alt+R"));
         assert_eq!(settings["startReplayKey"], json!("Ctrl+Shift+F8"));
-        assert_eq!(settings["autoUpload"], true);
+        assert_eq!(settings["autoUpload"], false);
         assert_eq!(settings["removeAfterUpload"], true);
         assert_eq!(settings["replaySound"], true);
         assert_eq!(settings["replayHud"], true);
@@ -2651,7 +2868,7 @@ mod tests {
             row.share = Some((String::new(), Remote {
                 id: "remote".into(), name: "raced.mp4".into(), url: String::new(),
                 raw: String::new(), size, kind: "video/mp4".into(),
-                pending: false, video_receipt: None,
+                pending: false, processing: false, video_receipt: None,
             }));
             row.share_original = Some(true);
         }

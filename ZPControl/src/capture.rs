@@ -27,6 +27,13 @@ where
     Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or_else(default_seconds))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AudioDevice {
+    pub kind: String,
+    pub name: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -48,6 +55,8 @@ pub struct Config {
     pub mic_device: String,
     #[serde(default)]
     pub output_device: String,
+    #[serde(default)]
+    pub extra_audio: Vec<AudioDevice>,
     pub cursor: bool,
     pub encoder: String,
     pub replay: bool,
@@ -68,6 +77,7 @@ impl Default for Config {
             mic: false,
             mic_device: String::new(),
             output_device: String::new(),
+            extra_audio: Vec::new(),
             cursor: true,
             encoder: "auto".into(),
             replay: false,
@@ -319,14 +329,80 @@ fn resolve_game_pid(cfg: &Config) -> Result<Option<u32>> {
     Ok(Some(pid))
 }
 
+pub(crate) fn validate_extra_audio(extras: &[AudioDevice]) -> Result<()> {
+    ensure!(extras.len() <= 6, "Choose at most 6 additional audio devices.");
+    for (index, device) in extras.iter().enumerate() {
+        ensure!(
+            matches!(device.kind.as_str(), "input" | "output"),
+            "Invalid additional audio device type."
+        );
+        ensure!(
+            !device.name.trim().is_empty()
+                && !device.name.chars().any(char::is_control)
+                && device.name.len() <= 512
+                && device.name.chars().count() <= 512,
+            "Invalid additional audio device name."
+        );
+        ensure!(
+            !extras[..index].iter().any(|previous| {
+                previous.kind == device.kind && previous.name == device.name
+            }),
+            "Additional audio devices must be distinct."
+        );
+    }
+    Ok(())
+}
+
+fn validate_audio_config(cfg: &Config) -> Result<()> {
+    validate_extra_audio(&cfg.extra_audio)?;
+    ensure!(audio_labels(cfg).len() <= 8, "Choose at most 8 audio tracks.");
+    for name in [&cfg.mic_device, &cfg.output_device] {
+        if !name.is_empty() {
+            ensure!(!name.chars().any(char::is_control), "Invalid audio device name.");
+        }
+    }
+    if cfg.system && !cfg.game_only && !cfg.output_device.is_empty() {
+        ensure!(
+            !cfg.extra_audio.iter().any(|device| {
+                device.kind == "output" && device.name == cfg.output_device
+            }),
+            "The selected output device is already included."
+        );
+    }
+    if cfg.mic && !cfg.mic_device.is_empty() {
+        ensure!(
+            !cfg.extra_audio.iter().any(|device| {
+                device.kind == "input" && device.name == cfg.mic_device
+            }),
+            "The selected microphone is already included."
+        );
+    }
+    Ok(())
+}
+
+fn has_audio(cfg: &Config) -> bool {
+    cfg.system || cfg.mic || !cfg.extra_audio.is_empty()
+}
+
 fn audio_labels(cfg: &Config) -> Vec<String> {
     let mut labels = Vec::new();
     if cfg.system {
-        labels.push(if cfg.game_only { "Game audio" } else { "System audio" }.into());
+        labels.push(if cfg.game_only {
+            "Game audio".into()
+        } else if !cfg.output_device.is_empty() {
+            cfg.output_device.clone()
+        } else {
+            "System audio".into()
+        });
     }
     if cfg.mic {
-        labels.push("Microphone".into());
+        labels.push(if cfg.mic_device.is_empty() {
+            "Microphone".into()
+        } else {
+            cfg.mic_device.clone()
+        });
     }
+    labels.extend(cfg.extra_audio.iter().map(|device| device.name.clone()));
     labels
 }
 
@@ -463,7 +539,7 @@ fn graph(c: &Config, path: VideoPath) -> Result<String> {
     );
     let w = c.height * 16 / 9;
     Ok(format!("gfxcapture={kind}={handle}:capture_cursor={}:display_border=1:width={w}:height={}:resize_mode=scale_aspect:max_framerate={},{}[v]",
-        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps,(c.system || c.mic || c.replay).then(now))))
+        u8::from(c.cursor),c.height,c.fps,path.filters(c.fps,(has_audio(c) || c.replay).then(now))))
 }
 #[cfg(test)]
 fn encode_command(tools: &Tools, dir: &Path, cfg: &Config, filter: &str, encoder: &str) -> Command {
@@ -482,8 +558,10 @@ fn capture_command(
     let mut c = command(&tools.ff);
     c.current_dir(dir)
         .args(["-hide_banner", "-loglevel", "error", "-nostats", "-y"]);
-    let both = cfg.system && cfg.mic;
-    if cfg.system || cfg.mic {
+    let labels = audio_labels(cfg);
+    let tracks = labels.len();
+    if tracks > 0 {
+        let channels = (tracks * 2).to_string();
         c.args([
             "-probesize",
             "32",
@@ -494,7 +572,7 @@ fn capture_command(
             "-ar",
             "48000",
             "-ac",
-            if both { "4" } else { "2" },
+            &channels,
             "-i",
             "pipe:0",
         ]);
@@ -502,34 +580,32 @@ fn capture_command(
     // Raw audio arrives in bursts. Give the capture source its own graph so
     // audio reads cannot stall the frame scheduler.
     c.args(["-filter_complex", filter]);
-    if both {
-        c.args(["-filter_complex","[0:a]asplit=2[sys][mic];[sys]pan=stereo|c0=c0|c1=c1[desk];[mic]pan=stereo|c0=c2|c1=c3[voice]"]);
+    if tracks > 1 {
+        let mut audio = format!("[0:a]asplit={tracks}");
+        for index in 0..tracks {
+            audio.push_str(&format!("[s{index}]"));
+        }
+        for index in 0..tracks {
+            audio.push_str(&format!(
+                ";[s{index}]pan=stereo|c0=c{}|c1=c{}[a{index}]",
+                index * 2,
+                index * 2 + 1
+            ));
+        }
+        c.args(["-filter_complex", &audio]);
     }
     c.args(["-map", "[v]"]);
     // Matroska displays title, but MP4 needs handler_name after remuxing.
-    let mut add_audio = |index: usize, input: &str, label: &str| {
-        c.args(["-map", input]);
+    for (index, label) in labels.iter().enumerate() {
+        let input = if tracks == 1 {
+            "0:a:0".to_owned()
+        } else {
+            format!("[a{index}]")
+        };
+        c.args(["-map", &input]);
         audio_metadata(&mut c, index, label);
-    };
-    if cfg.system {
-        add_audio(
-            0,
-            if both { "[desk]" } else { "0:a:0" },
-            if cfg.game_only {
-                "Game audio"
-            } else {
-                "System audio"
-            },
-        );
     }
-    if cfg.mic {
-        add_audio(
-            usize::from(both),
-            if both { "[voice]" } else { "0:a:0" },
-            "Microphone",
-        );
-    }
-    if cfg.system || cfg.mic {
+    if tracks > 0 {
         c.args(["-c:a", "aac", "-b:a", "160k", "-shortest"]);
     }
     c.args([
@@ -850,6 +926,7 @@ impl Capture {
         settings: &Value,
         check: impl Fn() -> Result<()>,
     ) -> Result<Self> {
+        validate_audio_config(&cfg)?;
         validate_game_only(&cfg)?;
         ensure!(
             (1..=MAX_BUFFER_SECONDS).contains(&cfg.seconds),
@@ -967,7 +1044,7 @@ impl Capture {
             );
         }
         check()?;
-        if rec.config.system || rec.config.mic {
+        if has_audio(&rec.config) {
             #[cfg(windows)]
             crate::audio::feed(
                 rec.child.stdin.take().unwrap(),
@@ -979,6 +1056,7 @@ impl Capture {
                 rec.config.mic_device.clone(),
                 rec.config.output_device.clone(),
                 epoch,
+                rec.config.extra_audio.clone(),
             )?;
             #[cfg(not(windows))]
             bail!("WASAPI requires Windows.");
@@ -1012,7 +1090,7 @@ impl Capture {
         check()?;
         // The aligned stream includes the device startup interval. Bookmarks
         // must use that same origin, even when the first packets arrive late.
-        if !(rec.config.system || rec.config.mic || rec.config.replay) {
+        if !(has_audio(&rec.config) || rec.config.replay) {
             rec.started = now();
             rec.clock = Instant::now();
         }
@@ -1200,6 +1278,7 @@ impl Capture {
 }
 
 fn validate_auto_config(cfg: &Config, expected: &Value) -> Result<()> {
+    validate_audio_config(cfg)?;
     let policy = crate::core::auto_policy(expected)?;
     let game = policy.mode == "game";
     let source = if game { "hwnd:" } else { "hmonitor:" };
@@ -1227,6 +1306,7 @@ impl Core {
         validate_auto_config(&cfg, expected)?;
         let expected_mic = cfg.mic.then(|| cfg.mic_device.clone());
         let expected_output = (cfg.system && !cfg.game_only).then(|| cfg.output_device.clone());
+        let expected_extra = cfg.extra_audio.clone();
         let check = || -> Result<()> {
             ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
             ensure!(validate(), "The game or capture source changed.");
@@ -1252,6 +1332,13 @@ impl Core {
                     "Automatic replay settings changed."
                 );
             }
+            let saved = self.data.lock();
+            let actual_extra = match saved.settings["capture"].get("extraAudio") {
+                Some(value) => serde_json::from_value::<Vec<AudioDevice>>(value.clone())
+                    .context("Automatic replay settings changed.")?,
+                None => Vec::new(),
+            };
+            ensure!(actual_extra == expected_extra, "Automatic replay settings changed.");
             Ok(())
         };
         let settings = self.data.lock().settings.clone();
@@ -1370,10 +1457,6 @@ impl Core {
                 let rec = lock.as_mut().context("Start instant replay first.")?;
                 let press = rec.clock.elapsed().as_millis() as u64;
                 let seconds = replay_request_seconds(v, &rec.config)?;
-                let upload_to = {
-                    let state = self.data.lock();
-                    (state.settings["autoUpload"] == true).then(|| state.last_scope.clone())
-                };
                 let game = rec.config.game.clone();
                 let file = if let Some(buffer) = &rec.buffer {
                     let snapshot = buffer.at_press(
@@ -1394,7 +1477,7 @@ impl Core {
                     drop(lock);
                     out
                 };
-                self.finish_replay(&file, &game, upload_to)?;
+                self.finish_replay(&file, &game)?;
                 return Ok(json!(file));
             }
             "bookmark" | "addBookmark" => {
@@ -1431,21 +1514,9 @@ impl Core {
         Ok(Value::Null)
     }
 
-    fn finish_replay(&self, file: &Path, game: &str, upload_to: Option<String>) -> Result<()> {
-        let added = self.ingest(vec![file.to_owned()], false, game)?;
-        ensure!(!added.is_empty(), "Couldn't add the replay to your Library.");
-        // Confirm the local save once, independently of uploads and desktop notifications.
+    fn finish_replay(&self, file: &Path, game: &str) -> Result<()> {
+        self.ingest_clip(file, game, crate::core::SavedClip::Replay)?;
         (self.event)("replaySaved", Value::Null);
-        if let Some(destination) = upload_to {
-            // Login can change during assembly. Never send that replay to
-            // a different account just because it finished saving later.
-            let _config = self.config_lock.lock();
-            if self.data.lock().last_scope != destination {
-                self.note("Your account changed. The replay was saved only on this PC.");
-            } else if let Err(error) = self.queue_saved_clip(file, "replay") {
-                self.note(&format!("Replay saved on this PC. Couldn't start the upload. {error}"));
-            }
-        }
         self.notify(
             "Replay saved",
             &file.file_name().unwrap_or_default().to_string_lossy(),
@@ -1540,6 +1611,178 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(kind: &str, name: &str) -> AudioDevice {
+        AudioDevice {
+            kind: kind.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn additional_audio_validates_devices_counts_and_primary_conflicts() -> Result<()> {
+        assert!(validate_extra_audio(&[]).is_ok());
+        assert!(validate_extra_audio(&[device("input", "Aux Mic")]).is_ok());
+        assert!(validate_extra_audio(&[device("output", "Aux Mix")]).is_ok());
+        for invalid in [
+            device("system", "Aux"),
+            device("input", ""),
+            device("input", "   "),
+            device("input", "Bad\nName"),
+            device("input", &"x".repeat(513)),
+        ] {
+            assert!(validate_extra_audio(&[invalid]).is_err());
+        }
+        let extras = (0..7)
+            .map(|index| device("input", &format!("Mic {index}")))
+            .collect::<Vec<_>>();
+        assert!(validate_extra_audio(&extras).is_err());
+        let duplicate = vec![device("input", "Same"), device("input", "Same")];
+        assert!(validate_extra_audio(&duplicate).is_err());
+        let distinct_kinds = vec![device("input", "Same"), device("output", "Same")];
+        assert!(validate_extra_audio(&distinct_kinds).is_ok());
+        assert!(validate_extra_audio(&[device("input", &"é".repeat(512))]).is_err());
+
+        let extras_only = Config {
+            system: false,
+            mic: false,
+            extra_audio: vec![device("input", "Aux Mic"), device("output", "Aux Mix")],
+            ..Config::default()
+        };
+        validate_audio_config(&extras_only)?;
+        assert!(has_audio(&extras_only));
+        assert!(!has_audio(&Config {
+            system: false,
+            mic: false,
+            ..Config::default()
+        }));
+
+        let mut duplicate = extras_only.clone();
+        duplicate.mic = true;
+        duplicate.mic_device = "Aux Mic".into();
+        assert!(validate_audio_config(&duplicate).is_err());
+        duplicate.mic = false;
+        validate_audio_config(&duplicate)?;
+        duplicate.system = true;
+        duplicate.output_device = "Aux Mix".into();
+        assert!(validate_audio_config(&duplicate).is_err());
+        duplicate.system = false;
+        validate_audio_config(&duplicate)?;
+        duplicate.system = true;
+        duplicate.game_only = true;
+        validate_audio_config(&duplicate)?;
+
+        duplicate.game_only = false;
+        duplicate.system = false;
+        duplicate.mic_device = "Bad\0Mic".into();
+        assert!(validate_audio_config(&duplicate).is_err());
+        duplicate.mic_device.clear();
+        duplicate.output_device = "Bad\nOutput".into();
+        assert!(validate_audio_config(&duplicate).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn additional_audio_labels_and_command_graphs_preserve_track_order() -> Result<()> {
+        let mut cfg = Config {
+            source: "hmonitor:1".into(),
+            output_device: "Speakers".into(),
+            mic: true,
+            mic_device: "Desk Mic".into(),
+            extra_audio: vec![device("input", "Aux Mic"), device("output", "Aux Mix")],
+            ..Config::default()
+        };
+        assert_eq!(
+            audio_labels(&cfg),
+            vec!["Speakers", "Desk Mic", "Aux Mic", "Aux Mix"]
+        );
+        let tools = Tools::from_dir(Path::new(""));
+        let cmd = capture_command(
+            &tools,
+            Path::new(""),
+            &cfg,
+            "testsrc2=size=64x64:rate=24,format=yuv420p[v]",
+            "libx264",
+            VideoPath::Cpu,
+            false,
+        );
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|pair| pair == ["-ac", "8"]));
+        let graphs = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-filter_complex")
+            .map(|pair| pair[1].to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(graphs.len(), 2);
+        assert_eq!(
+            graphs[1],
+            "[0:a]asplit=4[s0][s1][s2][s3];[s0]pan=stereo|c0=c0|c1=c1[a0];[s1]pan=stereo|c0=c2|c1=c3[a1];[s2]pan=stereo|c0=c4|c1=c5[a2];[s3]pan=stereo|c0=c6|c1=c7[a3]"
+        );
+        for (index, label) in audio_labels(&cfg).iter().enumerate() {
+            let tag = format!("-metadata:s:a:{index}");
+            let title = format!("title={label}");
+            assert!(args.windows(2).any(|pair| pair == [tag.as_str(), title.as_str()]));
+        }
+
+        cfg.system = false;
+        cfg.mic = false;
+        cfg.extra_audio = vec![device("output", "Aux Mix")];
+        let single = capture_command(
+            &tools,
+            Path::new(""),
+            &cfg,
+            "testsrc2=size=64x64:rate=24,format=yuv420p[v]",
+            "libx264",
+            VideoPath::Cpu,
+            false,
+        );
+        let args = single
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|pair| pair == ["-ac", "2"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:a:0"]));
+        assert_eq!(
+            args.windows(2)
+                .filter(|pair| pair[0] == "-filter_complex")
+                .count(),
+            1
+        );
+        assert!(graph(&cfg, VideoPath::Cpu)?.contains("RTCSTART"));
+
+        cfg.system = true;
+        cfg.mic = true;
+        cfg.extra_audio = (0..6)
+            .map(|index| device("input", &format!("Aux {index}")))
+            .collect();
+        validate_audio_config(&cfg)?;
+        let eight = capture_command(
+            &tools,
+            Path::new(""),
+            &cfg,
+            "testsrc2=size=64x64:rate=24,format=yuv420p[v]",
+            "libx264",
+            VideoPath::Cpu,
+            false,
+        );
+        let args = eight
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|pair| pair == ["-ac", "16"]));
+        let graph = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-filter_complex")
+            .nth(1)
+            .map(|pair| pair[1].to_string())
+            .unwrap();
+        assert!(graph.starts_with("[0:a]asplit=8[s0][s1][s2][s3][s4][s5][s6][s7];"));
+        assert!(graph.contains("[s7]pan=stereo|c0=c14|c1=c15[a7]"));
+        Ok(())
+    }
 
     #[test]
     fn hardware_capture_keeps_frames_on_device_and_preserves_output_cadence() -> Result<()> {
@@ -1716,7 +1959,7 @@ mod tests {
         )?;
         app.update_settings(&json!({"notify":false}))?;
         let first = app.clips.join("Game replay 2026-12-26 20-10-00 abcde.mp4");
-        assert!(app.finish_replay(&first, "Game", None).is_err());
+        assert!(app.finish_replay(&first, "Game").is_err());
         assert!(app.capture_action("replay", &Value::Null).is_err());
         assert!(app.capture_action("bookmark", &Value::Null).is_err());
         let recording = app.clips.join("Recording.mp4");
@@ -1726,8 +1969,9 @@ mod tests {
         assert_eq!(count(), 0);
 
         fs::write(&first, b"replay")?;
-        app.finish_replay(&first, "Game", Some(String::new()))?;
-        assert_eq!(app.data.lock().jobs[0].stage, "Waiting for account");
+        app.finish_replay(&first, "Game")?;
+        assert!(app.data.lock().jobs.is_empty());
+        assert_eq!(app.data.lock().library.last().unwrap().capture_kind(), Some("replay"));
         assert_eq!(count(), 1);
         assert!(!events.lock().iter().any(|topic| topic == "notify"));
 
@@ -1735,9 +1979,53 @@ mod tests {
         app.update_settings(&json!({"notify":true,"replaySound":false,"autoUpload":false}))?;
         let second = app.clips.join("Game replay 2026-12-26 20-11-00 abcde.mp4");
         fs::write(&second, b"second replay")?;
-        app.finish_replay(&second, "Game", None)?;
+        app.finish_replay(&second, "Game")?;
+        assert!(app.data.lock().jobs.is_empty());
         assert_eq!(count(), 2);
         assert_eq!(events.lock().iter().filter(|t| *t == "notify").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_replay_rejects_stale_saved_additional_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            Tools::from_dir(Path::new("")),
+            Arc::new(|_, _| {}),
+        )?;
+        let policy = json!({"enabled":true,"mode":"game","games":[],"sound":true,"mic":false});
+        let cfg = Config {
+            source: "hwnd:1".into(),
+            replay: true,
+            game_only: true,
+            mic: false,
+            extra_audio: vec![device("input", "Aux Mic")],
+            ..Config::default()
+        };
+        for saved in [
+            Value::Null,
+            json!([{"kind":"input","name":"Changed Mic"}]),
+            json!([{"kind":"input"}]),
+            json!([{"kind":"input","name":"Aux Mic","unknown":true}]),
+        ] {
+            core.data.lock().settings["autoReplay"] = policy.clone();
+            core.data.lock().settings["capture"]["extraAudio"] = saved;
+            let error = core
+                .start_auto_replay(cfg.clone(), &policy, || true)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Automatic replay settings changed.");
+            assert!(core.capture.lock().is_none());
+        }
+        core.data.lock().settings["capture"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extraAudio");
+        let error = core
+            .start_auto_replay(cfg, &policy, || true)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Automatic replay settings changed.");
         Ok(())
     }
 
@@ -1771,6 +2059,7 @@ mod tests {
     #[test]
     fn config_defaults_and_null_seconds() -> Result<()> {
         let defaults: Config = serde_json::from_value(json!({}))?;
+        assert!(defaults.extra_audio.is_empty());
         assert_eq!(defaults.seconds, 30);
         assert_eq!(defaults.buffer_seconds, 0);
         assert!(!defaults.game_only);
@@ -1787,7 +2076,7 @@ mod tests {
         assert!(game.game_only);
         assert_eq!(serde_json::to_value(game)?["gameOnly"], true);
         assert!(serde_json::to_value(Config::default())?.get("bufferSeconds").is_none());
-        let devices = Config {
+        let mut devices = Config {
             mic_device: "Microphone \"A\" & B".into(),
             output_device: "Speakers & Headphones".into(),
             ..Config::default()
@@ -1798,6 +2087,17 @@ mod tests {
         let roundtrip: Config = serde_json::from_value(value)?;
         assert_eq!(roundtrip.mic_device, devices.mic_device);
         assert_eq!(roundtrip.output_device, devices.output_device);
+        devices.extra_audio = vec![device("input", "Aux Mic"), device("output", "Aux Mix")];
+        let value = serde_json::to_value(&devices)?;
+        assert_eq!(value["extraAudio"], json!([
+            {"kind":"input","name":"Aux Mic"},
+            {"kind":"output","name":"Aux Mix"}
+        ]));
+        let roundtrip: Config = serde_json::from_value(value)?;
+        assert_eq!(roundtrip.extra_audio, devices.extra_audio);
+        assert!(serde_json::from_value::<AudioDevice>(json!({
+            "kind":"input","name":"Aux Mic","unknown":true
+        })).is_err());
         Ok(())
     }
 
@@ -1952,7 +2252,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_labels_cover_game_system_and_microphone() -> Result<()> {
+    fn metadata_labels_cover_game_system_microphone_and_additional_devices() -> Result<()> {
         assert_eq!(
             audio_labels(&Config {
                 game_only: true,
@@ -1967,6 +2267,16 @@ mod tests {
                 ..Config::default()
             }),
             vec!["System audio", "Microphone"]
+        );
+        assert_eq!(
+            audio_labels(&Config {
+                output_device: "Speakers".into(),
+                mic: true,
+                mic_device: "Desk Mic".into(),
+                extra_audio: vec![device("output", "Aux Mix")],
+                ..Config::default()
+            }),
+            vec!["Speakers", "Desk Mic", "Aux Mix"]
         );
         let mut cmd = Command::new("metadata-test");
         audio_metadata(&mut cmd, 0, "Game audio");
@@ -2284,6 +2594,24 @@ mod tests {
         assert_eq!(app.data.lock().library.len(), 1);
         Ok(())
     }
+    fn write_synthetic_audio(pipe: &mut impl Write, tracks: usize, millis: usize) -> Result<()> {
+        let mut data = Vec::with_capacity(48 * millis * tracks * 4);
+        for frame in 0..48 * millis {
+            let time = frame as f64 / 48000.0;
+            for track in 0..tracks {
+                let sample = ((time * (440.0 + 110.0 * track as f64)
+                    * std::f64::consts::TAU)
+                    .sin()
+                    * 6000.0) as i16;
+                for _ in 0..2 {
+                    data.extend_from_slice(&sample.to_le_bytes());
+                }
+            }
+        }
+        pipe.write_all(&data)?;
+        Ok(())
+    }
+
     fn audio_segments(
         tools: &Tools,
         dir: &Path,
@@ -2298,7 +2626,7 @@ mod tests {
         let mut child = encode_command(tools, dir, c, &filter, "libx264").spawn()?;
         let mut pipe = child.stdin.take().unwrap();
         // The live pipe supplies interleaved 48 kHz stereo i16 pairs.
-        let sources = usize::from(c.system) + usize::from(c.mic);
+        let sources = audio_labels(c).len();
         let data = vec![0u8; 48 * millis * sources * 2 * 2];
         let sent = pipe.write_all(&data);
         drop(pipe);
@@ -2306,6 +2634,198 @@ mod tests {
         ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         sent?;
         Ok(parts(dir))
+    }
+
+    fn synthetic_segments(
+        tools: &Tools,
+        dir: &Path,
+        cfg: &Config,
+        millis: usize,
+    ) -> Result<Vec<Segment>> {
+        let filter = format!(
+            "testsrc2=size=320x180:rate={}:duration={},format=yuv420p[v]",
+            cfg.fps,
+            millis / 1000 + 1
+        );
+        let mut child = encode_command(tools, dir, cfg, &filter, "libx264").spawn()?;
+        let mut pipe = child.stdin.take().unwrap();
+        let sent = write_synthetic_audio(&mut pipe, audio_labels(cfg).len(), millis);
+        drop(pipe);
+        let output = child.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        sent?;
+        Ok(parts(dir))
+    }
+
+    fn assert_synthetic_tracks(
+        tools: &Tools,
+        file: &Path,
+        cfg: &Config,
+        seconds: f64,
+    ) -> Result<()> {
+        let info = tools.probe(file, &Cancel::default())?;
+        let labels = audio_labels(cfg);
+        assert_eq!(info.audio.len(), labels.len());
+        assert_eq!(
+            info.audio
+                .iter()
+                .map(|track| track.label.as_str())
+                .collect::<Vec<_>>(),
+            labels.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(info
+            .audio
+            .iter()
+            .all(|track| track.codec == "aac" && track.channels == 2));
+        assert!(
+            (info.duration - seconds).abs() < 0.15,
+            "duration {}",
+            info.duration
+        );
+
+        let mut frames = command(&tools.probe);
+        frames
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=nb_read_frames",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(file);
+        let count = run(frames, 20, &Cancel::default(), |_| {})?;
+        let count = std::str::from_utf8(&count)?.trim().parse::<u32>()?;
+        assert_eq!(count, (seconds * f64::from(cfg.fps)).round() as u32);
+
+        for (track, _) in labels.iter().enumerate() {
+            let mut decode = tools.ffmpeg();
+            decode
+                .args([
+                    "-i",
+                    file.to_str().unwrap(),
+                    "-map",
+                    &format!("0:a:{track}"),
+                    "-t",
+                    "1",
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "pipe:1",
+                ]);
+            let pcm = run(decode, 20, &Cancel::default(), |_| {})?;
+            let samples = pcm
+                .chunks_exact(4)
+                .map(|frame| {
+                    let left = i16::from_le_bytes([frame[0], frame[1]]) as f64;
+                    let right = i16::from_le_bytes([frame[2], frame[3]]) as f64;
+                    assert!((left - right).abs() < 2.0);
+                    (left + right) / 2.0
+                })
+                .collect::<Vec<_>>();
+            let power = |frequency: f64| {
+                let mut real = 0.0;
+                let mut imaginary = 0.0;
+                for (index, sample) in samples.iter().enumerate() {
+                    let phase = std::f64::consts::TAU * frequency * index as f64 / 48000.0;
+                    real += sample * phase.cos();
+                    imaginary -= sample * phase.sin();
+                }
+                (real * real + imaginary * imaginary) / samples.len().pow(2) as f64
+            };
+            let expected = power(440.0 + 110.0 * track as f64);
+            assert!(expected > 1_000_000.0, "track {track}: {expected}");
+            for other in 0..labels.len() {
+                if other != track {
+                    let crosstalk = power(440.0 + 110.0 * other as f64);
+                    assert!(
+                        crosstalk < expected / 1000.0,
+                        "track {track}, other {other}: {crosstalk} vs {expected}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_three_and_eight_track_disk_and_memory_replays() -> Result<()> {
+        let tools = Tools::from_dir(Path::new(""));
+        for tracks in [3, 8] {
+            let dir = tempfile::tempdir()?;
+            let primaries = if tracks == 8 { 2 } else { 0 };
+            let extras = (0..tracks - primaries)
+                .map(|index| {
+                    device(
+                        if index % 2 == 0 { "input" } else { "output" },
+                        &format!("Aux {index}"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let cfg = Config {
+                fps: 24,
+                mbps: 1,
+                system: primaries == 2,
+                mic: primaries == 2,
+                replay: true,
+                seconds: 2,
+                buffer_seconds: 15,
+                extra_audio: extras,
+                ..Config::default()
+            };
+            validate_audio_config(&cfg)?;
+            let rows = synthetic_segments(&tools, dir.path(), &cfg, 4500)?;
+            let disk = dir.path().join(format!("Disk {tracks}.mp4"));
+            assemble_with_config(
+                &tools,
+                dir.path(),
+                &rows,
+                &disk,
+                0.0,
+                Some(4.0),
+                Some(&cfg),
+            )?;
+            assert_synthetic_tracks(&tools, &disk, &cfg, 4.0)?;
+
+            let memory_dir = tempfile::tempdir()?;
+            let mut child = capture_command(
+                &tools,
+                memory_dir.path(),
+                &cfg,
+                "color=c=navy:s=96x64:r=24:d=6,format=yuv420p[v]",
+                "libx264",
+                VideoPath::Cpu,
+                true,
+            )
+            .spawn()?;
+            let mut pipe = child.stdin.take().unwrap();
+            let writer = thread::spawn(move || write_synthetic_audio(&mut pipe, tracks, 6000));
+            let result = child.wait_with_output()?;
+            ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            writer.join().unwrap()?;
+            let buffer = Buffer::from_fixture(&result.stdout, cfg.buffer_seconds)?;
+            let snapshot = buffer.snapshot(2, cfg.fps, false)?;
+            let memory = memory_dir.path().join(format!("Memory {tracks}.mp4"));
+            save_snapshot(&tools, &memory, &snapshot, &audio_labels(&cfg))?;
+            assert_synthetic_tracks(&tools, &memory, &cfg, 2.0)?;
+        }
+        Ok(())
     }
 
     #[test]

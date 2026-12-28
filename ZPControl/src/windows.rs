@@ -417,6 +417,7 @@ fn automatic_config(settings: &Value, game: &DetectedGame, available: &Value) ->
     cfg.system = auto["sound"] == true;
     cfg.game_only = cfg.system && auto["mode"] == "game";
     cfg.mic = auto["mic"] == true;
+    crate::capture::validate_extra_audio(&cfg.extra_audio)?;
     Ok(cfg)
 }
 
@@ -486,6 +487,7 @@ fn manual_replay_config(
     cfg.system = auto["sound"] == true;
     cfg.game_only = cfg.system;
     cfg.mic = auto["mic"] == true;
+    crate::capture::validate_extra_audio(&cfg.extra_audio)?;
     Ok(cfg)
 }
 
@@ -609,11 +611,25 @@ fn paste(app: &Core) -> Result<Vec<Value>> {
     crate::media::run(c, 30, &Cancel::default(), |_| {})?;
     app.ingest(vec![out], false, "")
 }
+fn replay_shortcut_config(app: &Core, v: &Value) -> Result<Value> {
+    ensure!(v.is_object(), "Start replay expects a capture config or null.");
+    let mut cfg = v.clone();
+    if cfg.get("extraAudio").is_none() {
+        cfg["extraAudio"] = app.data.lock().settings["capture"]
+            .get("extraAudio")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+    }
+    let extras: Vec<crate::capture::AudioDevice> =
+        serde_json::from_value(cfg["extraAudio"].clone())?;
+    crate::capture::validate_extra_audio(&extras)?;
+    cfg["replay"] = json!(true);
+    Ok(cfg)
+}
 fn start_replay_shortcut(app: &Arc<Core>, v: &Value) -> Result<Value> {
     ensure!(app.capture.lock().is_none(), "Stop the current capture first.");
     if v.is_object() {
-        let mut cfg = v.clone();
-        cfg["replay"] = json!(true);
+        let cfg = replay_shortcut_config(app, v)?;
         return app.capture_action("record", &cfg);
     }
     ensure!(v.is_null(), "Start replay expects a capture config or null.");
@@ -775,6 +791,8 @@ fn web_request(
                 include_bytes!("../../ZPC-ui/index.html"),
             ),
             "/app.css" => ("text/css", include_bytes!("../../ZPC-ui/app.css")),
+            "/limiter.js" => ("text/javascript", include_bytes!("../../ZPC-ui/limiter.js")),
+            "/mixer.js" => ("text/javascript", include_bytes!("../../ZPC-ui/mixer.js")),
             "/app.js" => ("text/javascript", include_bytes!("../../ZPC-ui/app.js")),
             "/plan.js" => ("text/javascript", include_bytes!("../../ZPC-ui/plan.js")),
             "/icons.js" => ("text/javascript", include_bytes!("../../ZPC-ui/icons.js")),
@@ -1314,7 +1332,7 @@ pub fn start() -> Result<()> {
                     window.set_title("ZP control · Finishing up…");
                     thread::spawn(move||{
                         for cancel in app.workers.lock().values(){cancel.store(true,Ordering::Relaxed)}
-                        app.drop_preview();
+                        app.drop_playback(None);
                         if app.capture.lock().is_some(){
                             if let Err(e)=app.capture_action("stopCapture",&Value::Null){
                                 (app.event)("shutdownError",json!(format!("Could not finish saving. {e:#}")));return
@@ -1473,9 +1491,36 @@ mod tests {
     }
 
     #[test]
+    fn replay_shortcut_preserves_saved_audio_only_when_omitted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            Tools::from_dir(Path::new("")),
+            Arc::new(|_, _| {}),
+        )?;
+        let saved = json!([{"kind":"input","name":"Aux Mic"}]);
+        core.data.lock().settings["capture"]["extraAudio"] = saved.clone();
+        let omitted = replay_shortcut_config(&core, &json!({"source":"hwnd:12"}))?;
+        assert_eq!(omitted["extraAudio"], saved);
+        assert_eq!(omitted["replay"], json!(true));
+        let explicit = replay_shortcut_config(
+            &core,
+            &json!({"source":"hwnd:12","extraAudio":[]}),
+        )?;
+        assert_eq!(explicit["extraAudio"], json!([]));
+        assert!(replay_shortcut_config(
+            &core,
+            &json!({"source":"hwnd:12","extraAudio":[{"kind":"input","name":""}]}),
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn manual_replay_selects_only_the_foreground_game() {
         let settings = json!({
-            "capture":{"source":"hwnd:99","sourceName":"Old","fps":30,"seconds":45},
+            "capture":{"source":"hwnd:99","sourceName":"Old","fps":30,"seconds":45,"extraAudio":[{"kind":"input","name":"Aux Mic"}]},
             "autoReplay":{"enabled":false,"mode":"desktop","sound":true,"mic":true}
         });
         let available = json!([
@@ -1499,6 +1544,18 @@ mod tests {
         assert_eq!(cfg.source_name, "Sample window");
         assert_eq!(cfg.game, "Sample");
         assert!(cfg.replay && cfg.system && cfg.game_only && cfg.mic);
+        assert_eq!(cfg.extra_audio.len(), 1);
+        assert_eq!(cfg.extra_audio[0].kind, "input");
+        assert_eq!(cfg.extra_audio[0].name, "Aux Mic");
+        let mut invalid = settings.clone();
+        invalid["capture"]["extraAudio"] = json!([{"kind":"input","name":""}]);
+        assert!(manual_replay_config(
+            &invalid,
+            &[background.clone(), game.clone()],
+            12,
+            &available,
+        )
+        .is_err());
         assert!(manual_replay_config(&settings, &[background, game], 11, &available).is_err());
     }
 
@@ -1616,7 +1673,7 @@ mod tests {
     #[test]
     fn automatic_source_and_audio_never_fall_back() {
         let mut settings = json!({
-            "capture":{"source":"hwnd:99","fps":30,"seconds":45,"cursor":false,"mic":true,"game":"Other"},
+            "capture":{"source":"hwnd:99","fps":30,"seconds":45,"cursor":false,"mic":true,"game":"Other","extraAudio":[{"kind":"output","name":"Aux Mix"}]},
             "autoReplay":{"enabled":true,"mode":"game","sound":true,"mic":false}
         });
         let sources = json!([
@@ -1631,6 +1688,12 @@ mod tests {
         assert_eq!(cfg.game, "Sample");
         assert_eq!((cfg.fps, cfg.seconds), (30, 45));
         assert!(cfg.replay && cfg.system && cfg.game_only && !cfg.mic && !cfg.cursor);
+        assert_eq!(cfg.extra_audio.len(), 1);
+        assert_eq!(cfg.extra_audio[0].kind, "output");
+        assert_eq!(cfg.extra_audio[0].name, "Aux Mix");
+        let mut invalid = settings.clone();
+        invalid["capture"]["extraAudio"] = json!([{"kind":"output","name":"Aux Mix"},{"kind":"output","name":"Aux Mix"}]);
+        assert!(automatic_config(&invalid, &game, &sources).is_err());
         game.foreground = false;
         settings["autoReplay"]["mode"] = json!("desktop");
         let cfg = automatic_config(&settings, &game, &sources).unwrap();

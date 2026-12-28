@@ -14,6 +14,14 @@
 
 </div>
 
+---
+
+## Donate
+
+[![Donate on Ko-fi](https://img.shields.io/badge/Ko--fi-donate-FF5E5B.svg?logo=kofi&logoColor=white)](https://ko-fi.com/deggo)
+
+---
+
 ## Description
 
 ZP control is a Windows companion app for [Zipline](https://github.com/diced/zipline). Save an instant replay with a shortcut or record a full session and add bookmarks as you play. Trim your clips and share them through your own Zipline server.
@@ -24,9 +32,10 @@ ZP control is a Windows companion app for [Zipline](https://github.com/diced/zip
 
 - Start instant replay when a supported game opens. Set separate shortcuts for 15, 30 and 60 second clips.
 - Buffer instant replay in [RAM](wiki/Performance.md) with automatic fallback to disk.
-- Record a game window or an entire display. Choose your microphone and audio output.
+- Record a game window or an entire display with game/system audio, your microphone, and extra input and output devices simultaneously.
 - Turn bookmarks into highlights without cutting up the full recording.
-- Trim a clip, scrub through each waveform and adjust the volume of each track.
+- Trim a clip and adjust each track as you listen. Mute a track or drag its volume line to hear the change immediately.
+- Mix audio locally into one stereo soundtrack when sharing multitrack recordings on Zipline. Keep local multitrack originals until verified cleanup.
 - Browse your Zipline library, filter by game and edit uploaded videos as new clips.
 - Compress a video to a size limit and check upload progress in Transfers.
 
@@ -41,7 +50,7 @@ ZP control is a Windows companion app for [Zipline](https://github.com/diced/zip
 2. Open **Capture** and check your audio settings. **Microphone is on by default.**
 3. With a game in focus, press **Ctrl+Shift+F8** to start replay. Press **Ctrl+Shift+F10** to save a clip.
 
-You can record and edit offline. To share, enter your Zipline server address and token in **Settings > Account**. By default, saved replays and exported highlights upload when you connect, including any queued clips. ZP control removes eligible local copies after verification. Review both options in **Settings > Sharing** before connecting.
+Replays, recordings and exported highlights stay in **On this PC**. Open a clip to trim it or mute individual tracks, then choose **Share on Zipline**. Connect your server under **Settings > Account**. To keep the original after sharing, turn off **Remove local clips after verification** under **Settings > Sharing**.
 
 ### Compatibility
 

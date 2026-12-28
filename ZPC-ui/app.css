@@ -700,6 +700,14 @@ header {
   justify-self: end;
   min-width: 0;
 }
+/* The replay timer fits beside centered search on wider windows. */
+@media (min-width: 1090px) {
+  header:has(.recControls button:only-child) {
+    grid-template-columns: minmax(0, 1fr) minmax(120px, 440px) minmax(0, 1fr);
+  }
+  header:has(.recControls button:only-child) #searchBox { grid-column: 2; }
+  header:has(.recControls button:only-child) #recordAction { grid-column: 3; }
+}
 header:has(.recControls) {
   grid-template-columns: minmax(0, 1fr) max-content;
 }
@@ -826,9 +834,6 @@ header > button,
 #foot .railReplay kbd {
   flex-shrink: 0;
   font-size: 9px;
-}
-#foot .railReplay.railActive {
-  color: var(--red);
 }
 #foot .railReplay[data-act="bookmark"] {
   color: var(--light);
@@ -1482,6 +1487,43 @@ body.railSmall #foot .profile {
 .poster:hover :is(img, canvas) {
   transform: scale(1.025);
 }
+.clipProcessing {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  background: rgb(3 5 17 / 62%);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  text-shadow: 0 1px 3px #000;
+}
+.processingNote {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+.processingNote,
+.clipProcessing svg {
+  color: var(--light);
+}
+.list .clipProcessing {
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .processingNote svg,
+  .clipProcessing svg {
+    animation: spin 1s linear infinite;
+  }
+}
 .poster .overType,
 .poster .flag {
   position: absolute;
@@ -1517,9 +1559,29 @@ body.railSmall #foot .profile {
   min-width: 0;
   padding: 10px 0 0;
 }
+.cardInfo .truncate {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
 .cardText {
   flex: 1;
   min-width: 0;
+}
+.grid .cardInfo {
+  flex-direction: column;
+  align-items: stretch;
+}
+.grid .cardText {
+  width: 100%;
+}
+.grid .cardActions {
+  align-self: flex-end;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
 }
 .cardActions {
   flex-shrink: 0;
@@ -1607,7 +1669,7 @@ button.liked:hover {
 .list .cardInfo {
   display: grid;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) 88px 112px 76px 90px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto) minmax(0, auto) auto;
   align-items: center;
   gap: 16px;
   min-width: 0;
@@ -1632,13 +1694,14 @@ button.liked:hover {
 .list .metaCol {
   display: block;
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
   color: var(--sub);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .list .metaStatus {
   overflow: visible;
@@ -1668,8 +1731,10 @@ button.liked:hover {
 }
 .list .cardActions {
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 0;
-  width: 90px;
+  width: auto;
+  max-width: 100%;
 }
 .pagination {
   justify-content: center;
@@ -1688,8 +1753,12 @@ button.liked:hover {
 }
 @media (max-width: 1000px) {
   .list .cardInfo {
-    grid-template-columns: minmax(0, 1fr) 72px 96px 68px 90px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto) minmax(0, auto) auto;
     gap: 8px;
+  }
+  .list .cardActions {
+    flex-wrap: wrap;
+    width: auto;
   }
 }
 #drop {
@@ -2425,7 +2494,7 @@ label.deleteLocation:has(input:focus-visible) {
 @media (min-width: 1280px) {
   dialog.wide .viewer-nav {
     position: fixed;
-    --viewer-edge: min(48px, (100vw - 1160px) / 4 - 22px);
+    --viewer-edge: min(48px, (100vw - var(--editor-width, 1160px)) / 4 - 22px);
   }
 }
 .viewerPlaceholder {
@@ -2479,22 +2548,6 @@ label.deleteLocation:has(input:focus-visible) {
 .editMeta > small {
   color: var(--sub);
   font-variant-numeric: tabular-nums;
-}
-.editMeta .segment {
-  flex-shrink: 0;
-  padding: 2px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: var(--panel);
-}
-.editMeta .segment button {
-  min-height: 24px;
-  padding: 3px 9px;
-  font-size: 11px;
-}
-.editMain .segment button {
-  flex: 1;
-  font-size: 12px;
 }
 .choice {
   display: flex;
@@ -2816,7 +2869,7 @@ label.deleteLocation:has(input:focus-visible) {
   margin-top: -11px;
 }
 #localDetails .error:empty,
-#previewStatus:empty,
+#playbackStatus:empty,
 .error:empty {
   display: none;
 }
@@ -4241,12 +4294,12 @@ dialog.wide:has(.editGrid)[open] .editMain > * {
   min-width: 0;
   color: var(--sub);
 }
-dialog.wide:has(.editGrid)[open] .editMain .player {
+.editStage .player {
   width: 100%;
   max-height: none;
   aspect-ratio: auto;
   flex: 1 1 0;
-  min-height: clamp(225px, calc(50vh - 75px), 480px);
+  min-height: clamp(220px, 42vh, 590px);
 }
 dialog.wide:has(.editGrid)[open] .editMain .trimmer {
   gap: 4px;
@@ -4437,13 +4490,11 @@ dialog.wide:has(.editGrid)[open] .editMain .trimmer [data-act="resetTrim"] {
   font-size: 12px;
   align-items: center;
 }
-dialog.wide:has(.editGrid)[open] .editMain .audioTracks {
-  gap: 4px;
+.editMain .audioTracks {
+  gap: 10px;
 }
-dialog.wide:has(.editGrid)[open] .editMain .audioTracks > .row:first-child {
-  height: 26px;
+.editMain .audioTracks > .row:first-child {
   min-height: 26px;
-  align-items: center;
   gap: 8px;
 }
 dialog.wide:has(.editGrid)[open] .editMain .audioTracks h3 {
@@ -4503,18 +4554,7 @@ dialog.wide:has(.editGrid)[open] .editMain #mixNote {
 .trackChoice:has(.choice input:not(:checked)) .trackLevel {
   color: var(--muted);
 }
-dialog.wide:has(.editGrid)[open] .editMain .audioTracks .help {
-  margin: 0;
-  overflow: hidden;
-  font-size: 11px;
-  line-height: 16px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-#previewStatus:empty {
-  display: none;
-}
-#previewStatus {
+#playbackStatus {
   color: var(--accent);
   line-height: 1.55;
 }
@@ -4529,19 +4569,6 @@ dialog.wide:has(.editGrid)[open] .editMain .audioTracks .help {
   font-size: 14px;
   font-weight: 600;
 }
-.editMain .segment button.on {
-  background: var(--tint);
-  color: var(--light);
-  box-shadow: none;
-}
-.editMain .segment button.on:hover {
-  background: var(--tint);
-  color: var(--txt);
-}
-.editMeta .segment,
-.editMeta .segment button {
-  border-radius: 4px;
-}
 @media (max-height: 760px) {
   dialog.wide:has(.editGrid)[open] {
     height: calc(100vh - 16px);
@@ -4551,12 +4578,8 @@ dialog.wide:has(.editGrid)[open] .editMain .audioTracks .help {
     padding: 8px 12px;
     gap: 6px;
   }
-  dialog.wide:has(.editGrid)[open] .editMain .audioTracks > .row:first-child {
-    height: 24px;
-    min-height: 24px;
-  }
-  dialog.wide:has(.editGrid)[open] .editMain .audioTracks .help {
-    line-height: 14px;
+  .editMain .audioTracks {
+    gap: 6px;
   }
 }
 @media (max-height: 655px) {
@@ -4692,11 +4715,6 @@ dialog.wide:has(.editGrid)[open] .editMain .audioTracks .help {
   }
 }
 
-.audioTracks h3 small {
-  margin-inline-start: 8px;
-  color: var(--sub);
-  font-weight: 400;
-}
 .trackChoices {
   display: flex;
   flex-direction: column;
@@ -4906,44 +4924,23 @@ dialog.wide:has(.editGrid)[open] .editMain .audioTracks .help {
 .trackChoice.is-muted .wavePlayhead {
   opacity: 0.45;
 }
+.trackChoice.is-muted .waveHeader:has(button.trackMute),
+.trackChoice.is-muted .waveHeader .choice:has(button.trackMute) {
+  opacity: 1;
+}
+.trackChoice.is-muted .waveHeader:has(button.trackMute) .choice:not(:has(button.trackMute)),
+.trackChoice.is-muted .waveHeader:has(button.trackMute) > small,
+.trackChoice.is-muted .waveHeader:has(button.trackMute) .trackLevel,
+.trackChoice.is-muted .waveHeader .choice:has(button.trackMute) > input,
+.trackChoice.is-muted .waveHeader .choice:has(button.trackMute) > span {
+  opacity: 0.45;
+}
 .trackChoice.is-muted .waveGain {
   opacity: 0.65;
 }
 .trackChoice.is-muted:has(.trackVolume:focus-visible) .waveGain {
   opacity: 1;
 }
-dialog.wide:has(.editGrid)[open] .editMain #player {
-  flex: 1 1 0;
-  min-height: clamp(200px, 32vh, 380px);
-}
-@media (max-height: 760px) {
-  .waveHeader {
-    min-height: 24px;
-    padding-top: 2px;
-  }
-  .waveLane {
-    height: 48px;
-  }
-}
-@media (max-height: 700px) and (min-width: 900px) {
-  dialog.wide:has(.editGrid)[open] .editMain:has(.trackChoice:nth-child(2)) {
-    gap: 8px;
-    padding: 8px;
-  }
-  dialog.wide:has(.editGrid)[open] .editMain:has(.trackChoice:nth-child(2)) #player {
-    min-height: 145px;
-  }
-  .waveHeader {
-    min-height: 22px;
-    padding-block: 1px 0;
-  }
-  .waveLane {
-    height: 48px;
-    min-height: 48px;
-    margin-block: 3px;
-  }
-}
-
 /* Direct clip editing and recording metadata. */
 .cardActions .clipEdit {
   flex: 0 0 auto;
@@ -4980,7 +4977,7 @@ dialog.wide:has(.editGrid)[open] .editMain #player {
 }
 .grid .cardInfo:has(.clipEdit) .cardActions {
   flex: 0 0 auto;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   justify-content: flex-end;
 }
 .recordingBadge {
@@ -5011,29 +5008,34 @@ dialog.wide:has(.editGrid)[open] .editMain #player {
   white-space: normal;
 }
 .cardInfo .smalltext:has(.recordingBadge) .gridMeta {
-  flex: 0 0 auto;
-  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.grid .cardText > .recordingBadge {
+  margin-top: 4px;
 }
 .list .metaCol:has(.recordingBadge) {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 3px 5px;
   overflow: visible;
   text-overflow: clip;
-  white-space: nowrap;
+  white-space: normal;
 }
 .list .cardInfo:has(.metaSize .recordingBadge) .cardText .recordingBadge {
   display: none;
 }
 .list .cardInfo:has(.clipEdit) {
-  grid-template-columns: minmax(0, 1fr) minmax(88px, max-content) 112px 76px auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto) minmax(0, auto) auto;
 }
 .list .cardInfo:has(.clipEdit) .cardActions {
   width: auto;
   min-width: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 /* A second modal dialog stays centered above the editor. */
@@ -5111,7 +5113,7 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
 
 @media (max-width: 1000px) {
   .list .cardInfo:has(.clipEdit) {
-    grid-template-columns: minmax(0, 1fr) minmax(72px, max-content) 96px 68px auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto) minmax(0, auto) auto;
     gap: 8px;
   }
 }
@@ -5180,4 +5182,367 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
   width: 240px;
   height: 5px;
   accent-color: var(--accent);
+}
+
+/* Audio device selection */
+.captureDevices {
+  min-width: 0;
+  gap: 10px;
+}
+.audioDeviceGroup {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg) 45%, var(--panel));
+}
+.audioGroupHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.audioGroupHead > :first-child {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+#addAudioDevice {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+#extraAudio {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  container-type: inline-size;
+}
+#extraAudio:empty {
+  display: none;
+}
+#extraAudio:not(:empty) {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.extraAudioRow {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.extraAudioRow select {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 8px;
+}
+.extraAudioRow select.extraAudioKind {
+  width: 100%;
+}
+.extraAudioRow select.extraAudioName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.extraAudioRow > * {
+  min-width: 0;
+}
+#addAudioDevice,
+button.removeAudioDevice {
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+}
+#addAudioDevice:enabled:hover,
+button.removeAudioDevice:enabled:hover {
+  border-color: var(--line2);
+  background: var(--raise);
+  color: var(--txt);
+}
+button.removeAudioDevice {
+  width: auto;
+}
+#extraAudioWarning,
+.audioWarning {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--red) 9%, var(--panel));
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+#extraAudioWarning:empty,
+.audioWarning:empty {
+  display: none;
+}
+#extraAudioDisclosure {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 359px) {
+  .extraAudioRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .extraAudioRow select.extraAudioKind {
+    grid-column: 1;
+    grid-row: 1;
+    width: 100%;
+  }
+  .extraAudioRow button.removeAudioDevice {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .extraAudioRow select.extraAudioName {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+}
+
+/* Per-track mute controls */
+.waveHeader,
+.waveHeader .choice {
+  min-width: 0;
+}
+.waveHeader .choice > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.waveHeader .choice > span small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.trackMute {
+  flex: 0 0 auto;
+  min-width: 0;
+  height: 20px;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--sub);
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 16px;
+  white-space: nowrap;
+}
+button.trackMute:enabled:hover {
+  border-color: var(--line2);
+  background: var(--raise);
+  color: var(--txt);
+}
+button.trackMute:focus-visible {
+  outline: 2px solid var(--light);
+  outline-offset: 1px;
+}
+.trackMute[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--tint);
+  color: var(--txt);
+}
+.trackChoice.is-muted button.trackMute[aria-pressed="true"] {
+  opacity: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+@media (max-width: 700px) {
+  .waveHeader {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 920px) {
+  .waveHeader {
+    gap: 6px;
+  }
+  .waveHeader .choice {
+    flex: 1 1 120px;
+  }
+  .waveHeader > small {
+    font-size: 10px;
+  }
+}
+/* The video and its trim controls share a stable column. A long list of
+   audio devices scrolls on its own without moving the picture offscreen. */
+.editStage,
+.editTools {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+}
+.editStage {
+  flex: 1 0 auto;
+}
+.editStage > :not(.player),
+.editTools > * {
+  flex-shrink: 0;
+}
+.editTools {
+  container: mixer / inline-size;
+}
+.editTools #editorAdvanced {
+  scroll-margin-block: 12px;
+}
+#player:not(:has(.viewer-nav:enabled)) .viewer-nav {
+  visibility: hidden;
+}
+#editorSplit {
+  display: none;
+  position: relative;
+  touch-action: none;
+  cursor: col-resize;
+  outline: none;
+}
+#editorSplit::before,
+#editorSplit::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 1px;
+  background: var(--line);
+}
+#editorSplit::after {
+  width: 4px;
+  height: 40px;
+  border-radius: 2px;
+  background: var(--line2);
+}
+#editorSplit:is(:hover, :focus-visible, .dragging)::before,
+#editorSplit:is(:hover, :focus-visible, .dragging)::after {
+  background: var(--light);
+}
+#editorSplit:focus-visible::after {
+  outline: 2px solid var(--light);
+  outline-offset: 3px;
+}
+@media (min-width: 900px) {
+  dialog.wide:has(#editorSplit)[open] {
+    --editor-width: min(2020px, 162vh + 60px, 100vw - 2 * clamp(16px, 25vw - 245px, 68px));
+    width: var(--editor-width);
+    height: min(96vh, 1180px);
+  }
+  dialog.wide:has(#editorSplit)[open] .editMain {
+    --inset: clamp(12px, 1.15vw, 22px);
+    display: grid;
+    grid-template-columns: minmax(0, var(--player-width, 68%)) 14px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+  }
+  .editMain:has(#editorSplit) > .editStage,
+  .editMain:has(#editorSplit) > .editTools {
+    padding-block: clamp(10px, 1.55vh, 20px);
+    gap: clamp(8px, 1.4vh, 18px);
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .editMain:has(#editorSplit) > .editStage {
+    padding-inline: var(--inset) calc(var(--inset) - 6px);
+  }
+  .editMain:has(#editorSplit) > .editTools {
+    padding-inline: calc(var(--inset) - 6px) var(--inset);
+  }
+  #editorSplit {
+    display: block;
+  }
+  .editMain:has(#editorSplit) #player {
+    min-height: 170px;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  }
+  .editMain .trimmer .range {
+    height: clamp(36px, 5vh, 56px);
+  }
+  .editMain .waveLane {
+    height: clamp(48px, 15vh - 54px, 112px);
+    margin: 6px 9px 9px;
+  }
+  .trackChoices:not(:has(.trackChoice:nth-child(3))) .waveLane {
+    height: clamp(60px, 13vh, 150px);
+  }
+  .editMain .waveHeader {
+    min-height: 32px;
+    padding: 6px 9px 0;
+    gap: 8px;
+  }
+  .editMain .trackChoices {
+    gap: clamp(6px, 1.1vh, 12px);
+  }
+  .editMain button.trackMute {
+    min-height: 24px;
+    padding-inline: 8px;
+  }
+  .editMain .waveHeader .choice > span {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .editTools #editorAdvanced > .stack {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .editTools #editorAdvanced #estimate {
+    grid-area: auto;
+  }
+  .editTools #custom .field {
+    flex-wrap: wrap;
+  }
+}
+@container mixer (max-width: 418px) {
+  .editTools .waveHeader {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto 4ch;
+    row-gap: 0;
+  }
+  .waveHeader > small {
+    grid-row: 2;
+    padding-left: 25px;
+  }
+  .waveHeader button.trackMute,
+  .waveHeader .trackLevel {
+    grid-row: 1 / span 2;
+  }
+  .waveHeader button.trackMute {
+    grid-column: 2;
+  }
+  .waveHeader .trackLevel {
+    grid-column: 3;
+  }
+}
+@media (min-width: 900px) and (max-height: 760px) {
+  dialog.wide:has(#editorSplit)[open] {
+    height: calc(100vh - 16px);
+  }
+  .editMain .waveHeader {
+    padding: 3px 6px 0;
+    min-height: 26px;
+  }
+  .editMain .waveLane {
+    margin: 3px 6px 5px;
+  }
+  .editMain .trackChoices {
+    gap: 5px;
+  }
+}
+@media (forced-colors: active) {
+  .trackMute[aria-pressed="true"] {
+    border-color: Highlight;
+    color: Highlight;
+  }
 }

@@ -43,7 +43,10 @@ pub struct Job {
     pub preview: String,
     pub output: Option<PathBuf>,
     pub output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_digest: Option<[u8; 32]>,
     pub encoder: String,
+    // Historical automatic jobs can still be displayed, never dispatched.
     pub automatic: bool,
     pub remove_after_upload: bool,
     pub library_id: String,
@@ -54,15 +57,11 @@ pub struct Job {
     pub recording_digest: Option<[u8; 32]>,
     // Persisted confirmation is required again if a retry needs a render.
     pub recording_confirmed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub export_scope: Option<String>,
-    #[serde(skip)]
-    pub retry_at: u64,
     #[serde(skip)]
     pub(crate) edit_lease: Option<Arc<Temp>>,
 }
-fn manual_recording(j: &Job) -> bool {
-    j.clip_kind == "recording"
+fn managed_capture(j: &Job) -> bool {
+    matches!(j.clip_kind.as_str(), "recording" | "replay" | "highlight")
         && !j.automatic
         && j.remove_after_upload
         && !j.is_edit()
@@ -99,7 +98,6 @@ impl Job {
 }
 enum Next {
     Done,
-    Offline,
     Follow(Api, Remote),
 }
 #[derive(Deserialize)]
@@ -130,8 +128,8 @@ fn check_recording(item: &Item) -> Result<()> {
     );
     Ok(())
 }
-// A filename alone never grants ownership. Only the replay writer and successful
-// highlight renderer call queue_saved_clip. Recheck their invariants on every use.
+// A filename alone never grants ownership. Generated clips must also have
+// capture/export provenance and the pinned file identity in the local library.
 fn generated_name(name: &str, kind: &str) -> bool {
     let Some((stem, suffix)) = name.strip_suffix(".mp4").and_then(|s| s.rsplit_once(' ')) else {
         return false;
@@ -175,6 +173,16 @@ pub(crate) fn saved_identity(file: &File, size: u64, mtime: u64) -> Result<Strin
     Ok(format!("{id}:{nanos}"))
 }
 
+// Apply the usual replay budget to edits at share time. Keep cuts, track
+// selection and faders on the original source for every encoding attempt.
+fn replay_edit_options(options: &Options) -> Options {
+    Options {
+        preset: "discord".into(),
+        force: true,
+        ..options.clone()
+    }
+}
+
 impl Core {
     fn check_clip_path(&self, file: &Path, kind: &str) -> Result<()> {
         let folder = match kind {
@@ -202,106 +210,6 @@ impl Core {
             );
         }
         Ok(())
-    }
-
-    pub(crate) fn queue_saved_clip(&self, file: &Path, kind: &str) -> Result<()> {
-        ensure!(kind != "recording", "Full recordings require manual sharing.");
-        if self.data.lock().settings["autoUpload"] != true {
-            return Ok(());
-        }
-        self.check_clip_path(file, kind)?;
-        let pin = pin_clip(file)?;
-        {
-            let _guard = self.saving.lock();
-            let mut s = self.data.lock();
-            if self.closing.load(Ordering::Acquire) || s.settings["autoUpload"] != true {
-                return Ok(());
-            }
-            let item = s.library.iter().find(|f| f.file == file).context("Clip missing from Library.")?;
-            ensure!(
-                !item.id.is_empty() && item.kind == "video/mp4" && item.bookmarks.is_empty()
-                    && item.share.is_none() && file.file_name().and_then(|n| n.to_str()) == Some(item.name.as_str()),
-                "The saved clip changed."
-            );
-            if s.jobs.iter().any(|j| j.automatic && j.library_id == item.id) {
-                return Ok(());
-            }
-            let mut remove_after_upload = s.settings["removeAfterUpload"] == true;
-            let mut scope = s.scope();
-            let stage = if scope.is_empty() {
-                scope = s.last_scope.clone();
-                "Waiting for account"
-            } else {
-                "Queued"
-            };
-            if kind == "highlight" {
-                let export = s.jobs.iter().find(|j| j.highlight.is_some() && j.options.export_only
-                        && j.stage == "Saving" && j.file != file && j.output.as_deref() == Some(file)
-                        && j.output_bytes == Some(item.size))
-                    .context("Missing highlight export.")?;
-                let Some(original) = &export.export_scope else { return Ok(()); };
-                ensure!(scope == *original, "Account changed during highlight export.");
-                if self.workers.lock().get(&export.id).is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return Ok(());
-                }
-                remove_after_upload &= export.remove_after_upload;
-            }
-            let job = Job {
-                id: uid(),
-                automatic: true,
-                remove_after_upload,
-                library_id: item.id.clone(),
-                clip_kind: kind.into(),
-                saved_id: saved_identity(&pin, item.size, item.created)?,
-                name: item.name.clone(),
-                game: item.game.clone(),
-                file: file.into(),
-                size: item.size,
-                mtime: item.created,
-                video: true,
-                scope,
-                created: now(),
-                stage: stage.into(),
-                ..Default::default()
-            };
-            s.jobs.insert(0, job);
-            if let Err(e) = serde_json::to_vec(&*s)
-                .map_err(anyhow::Error::from)
-                .and_then(|data| self.write_library(&data))
-            {
-                s.jobs.remove(0);
-                return Err(e);
-            }
-        }
-        drop(pin);
-        self.job_event();
-        Ok(())
-    }
-
-    pub(crate) fn resume_clip_uploads(self: &Arc<Self>) {
-        let mut ready = false;
-        {
-            let mut s = self.data.lock();
-            if s.jobs.is_empty() { return; }
-            let scope = s.scope();
-            if self.closing.load(Ordering::Acquire) || s.settings["autoUpload"] != true || scope.is_empty() {
-                return;
-            }
-            for j in &mut s.jobs {
-                if j.automatic && j.scope == scope && !j.deleted && !j.local_removed {
-                    if matches!(j.stage.as_str(), "Waiting for account" | "Waiting for connection")
-                        && now() >= j.retry_at
-                    {
-                        j.stage = "Queued".into();
-                        j.error.clear();
-                    }
-                    ready |= j.stage == "Queued";
-                }
-            }
-        }
-        if ready {
-            self.pump();
-        }
     }
 
     pub fn export_highlights(self: &Arc<Self>, v: &Value) -> Result<Value> {
@@ -375,9 +283,6 @@ impl Core {
             "Recording or bookmarks changed. Reopen this recording."
         );
         check_recording(item)?;
-        let export_scope = (state.settings["autoUpload"] == true).then(|| {
-            if state.user.is_some() { state.scope() } else { state.last_scope.clone() }
-        });
         let jobs: Vec<_> = plans
             .into_iter()
             .map(|(number, options)| Job {
@@ -385,8 +290,6 @@ impl Core {
                 name: format!("{}.mp4", highlight_stem(&item.file, number)),
                 game: item.game.clone(),
                 highlight: Some(number),
-                export_scope: export_scope.clone(),
-                remove_after_upload: export_scope.is_some() && state.settings["removeAfterUpload"] == true,
                 file: item.file.clone(),
                 size: item.size,
                 mtime: item.created,
@@ -420,13 +323,14 @@ impl Core {
         );
         ensure!(
             !temporary || options.local || options.export_only,
-            "Choose Preview edit or Save copy for an edited clip."
+            "Reopen the clip in the editor and choose Save copy or Share as new clip."
         );
         let name = if temporary { edited_name(&item) } else { item.name.clone() };
         let id = uid();
-        // Only an explicit full-recording share can grant cleanup. Imports,
-        // temporary edits, and exports retain the ordinary queue behavior.
-        let recording_request = item.recording
+        // Only a manual editor share can authorize removal. The library owns
+        // the source kind, never the UI, filename or import directory.
+        let kind = item.capture_kind();
+        let recording_request = kind.is_some()
             && v["removeRecording"] == true
             && !temporary
             && !options.export_only;
@@ -441,7 +345,7 @@ impl Core {
                 !item.favorite && item.kind == "video/mp4" && item.file_identity.is_some(),
                 "This recording cannot be shared with cleanup."
             );
-            self.check_clip_path(&item.file, "recording")?;
+            self.check_clip_path(&item.file, kind.context("Missing capture source.")?)?;
             let original = pin_clip(&item.file)?;
             let actual = saved_identity(&original, item.size, item.created)?;
             ensure!(
@@ -485,7 +389,7 @@ impl Core {
                     .find(|entry| entry.id == item.id)
                     .context("Recording no longer in Library.")?;
                 ensure!(
-                    current == &item && current.recording && !current.favorite,
+                    current == &item && current.capture_kind() == kind && !current.favorite,
                     "Recording changed. Reopen it before sharing."
                 );
                 let actual = identity.as_ref().context("Missing recording identity.")?;
@@ -506,24 +410,6 @@ impl Core {
                 options.export_only || !scope.is_empty(),
                 "Connect your Zipline account in Settings."
             );
-            // A matching preview is the exact export. Hand it to this job before the editor closes.
-            if !managed && (options.local || options.export_only) && v["sample"].is_string() {
-                let mut matching = options.clone();
-                matching.export_only = false;
-                if let Some(sample) = self.samples.lock().remove(v["sample"].as_str().unwrap()) {
-                    if !sample.proxy
-                        && sample.item == item.id
-                        && sample.options == matching
-                        && sample
-                            .file
-                            .0
-                            .metadata()
-                            .is_ok_and(|m| m.len() == sample.output.bytes)
-                    {
-                        self.prepared.lock().insert(id.clone(), sample);
-                    }
-                }
-            }
             state.jobs.insert(
                 0,
                 Job {
@@ -542,7 +428,7 @@ impl Core {
                     created: now(),
                     stage: "Queued".into(),
                     remove_after_upload: managed,
-                    clip_kind: if managed { "recording".into() } else { String::new() },
+                    clip_kind: kind.unwrap_or_default().into(),
                     saved_id,
                     recording_confirmed: managed && confirmed,
                     ..Default::default()
@@ -555,8 +441,6 @@ impl Core {
                 if let Some(index) = state.jobs.iter().position(|j| j.id == id) {
                     state.jobs.remove(index);
                 }
-                drop(state);
-                self.prepared.lock().remove(&id);
             }
             return Err(e);
         }
@@ -612,7 +496,6 @@ impl Core {
         {
             let mut s = self.data.lock();
             let scope = s.scope();
-            let enabled = s.settings["autoUpload"] == true;
             let j = s
                 .jobs
                 .iter_mut()
@@ -626,8 +509,8 @@ impl Core {
                         "The edited copy is no longer available. Open it again."
                     );
                     ensure!(
-                        !j.automatic || (enabled && !j.local_removed && j.stage != "Done"),
-                        "This automatic upload is disabled or complete."
+                        !j.automatic,
+                        "Open the saved clip in On this PC to share it."
                     );
                     ensure!(
                         j.finished() && !j.deleted && (j.stage != "Done" || j.remote.is_some()),
@@ -649,7 +532,6 @@ impl Core {
                     if matches!(j.stage.as_str(), "Queued" | "Waiting for account" | "Waiting for connection") {
                         j.stage = "Canceled".into();
                         j.edit_lease = None;
-                        self.prepared.lock().remove(key);
                     }
                 }
                 "show" => {
@@ -715,7 +597,7 @@ impl Core {
                     app.pumping.store(false, Ordering::Release);
                     return;
                 }
-                let Some(j) = s.jobs.iter_mut().rev().find(|j| j.stage == "Queued") else {
+                let Some(j) = s.jobs.iter_mut().rev().find(|j| !j.automatic && j.stage == "Queued") else {
                     app.pumping.store(false, Ordering::Release);
                     return;
                 };
@@ -726,20 +608,6 @@ impl Core {
             app.job_event();
             match app.execute(&j, &cancel) {
                 Ok(Next::Done) => app.complete(&j.id, &cancel, Ok(())),
-                Ok(Next::Offline) => {
-                    app.edit_job(&j.id, true, |v| {
-                        app.workers.lock().remove(&j.id);
-                        if cancel.load(Ordering::Acquire) || app.closing.load(Ordering::Acquire) {
-                            v.stage = "Canceled".into();
-                            v.edit_lease = None;
-                            app.prepared.lock().remove(&j.id);
-                        } else {
-                            v.stage = "Waiting for connection".into();
-                            v.error = "Unable to reach Zipline. Saved locally. Retrying shortly.".into();
-                            v.retry_at = now().saturating_add(30_000);
-                        }
-                    });
-                }
                 Ok(Next::Follow(api, remote)) => {
                     if j.is_edit() {
                         app.edit_job(&j.id, false, |v| v.edit_lease = None);
@@ -756,20 +624,6 @@ impl Core {
             }
         });
     }
-    fn saved_item(&self, s: &State, j: &Job) -> Result<usize> {
-        ensure!(
-            j.automatic && j.clip_kind != "recording" && !j.is_edit() && !j.deleted && !j.local_removed && !j.library_id.is_empty()
-                && !j.options.local && !j.options.export_only && j.highlight.is_none()
-                && !j.scope.is_empty() && j.scope == s.scope() && s.settings["autoUpload"] == true
-                && !self.closing.load(Ordering::Acquire),
-            "Automatic upload stopped or account changed."
-        );
-        self.check_clip_path(&j.file, &j.clip_kind)?;
-        s.library.iter().position(|f| f.id == j.library_id && f.file == j.file
-            && f.size == j.size && f.created == j.mtime && f.kind == "video/mp4"
-            && f.bookmarks.is_empty()).context("Clip removed or changed in Library.")
-    }
-
     fn linked_recording<'a>(
         &self,
         state: &'a State,
@@ -786,7 +640,7 @@ impl Core {
             .find(|item| item.id == id)
             .context("Recording no longer in Library.")?;
         ensure!(
-            item.recording
+            item.capture_kind().is_some()
                 && !item.favorite
                 && item.kind == "video/mp4"
                 && item.file == file
@@ -799,12 +653,12 @@ impl Core {
         Ok(item)
     }
 
-    fn pin_managed_recording(&self, j: &Job) -> Result<File> {
+    fn pin_managed_capture(&self, j: &Job) -> Result<File> {
         ensure!(
-            manual_recording(j) && j.video && !j.saved_id.is_empty() && !j.deleted && !j.local_removed,
+            managed_capture(j) && j.video && !j.saved_id.is_empty() && !j.deleted && !j.local_removed,
             "Invalid recording share."
         );
-        self.check_clip_path(&j.file, "recording")?;
+        self.check_clip_path(&j.file, &j.clip_kind)?;
         let pin = pin_clip(&j.file)?;
         let identity = saved_identity(&pin, j.size, j.mtime)?;
         ensure!(identity == j.saved_id, "The saved recording changed.");
@@ -816,7 +670,8 @@ impl Core {
                 .find(|job| job.id == j.id)
                 .context("Upload no longer available.")?;
             ensure!(
-                manual_recording(current)
+                managed_capture(current)
+                    && current.clip_kind == j.clip_kind
                     && current.video
                     && !current.saved_id.is_empty()
                     && !current.local_removed
@@ -835,7 +690,7 @@ impl Core {
                     && !current.deleted,
                 "Recording share changed. Reopen it before retrying."
             );
-            self.linked_recording(
+            let linked = self.linked_recording(
                 &state,
                 &j.library_id,
                 &j.file,
@@ -844,6 +699,7 @@ impl Core {
                 &j.name,
                 &j.saved_id,
             )?;
+            ensure!(linked.capture_kind() == Some(j.clip_kind.as_str()), "Capture type changed.");
         }
         ensure!(
             saved_identity(&pin, j.size, j.mtime)? == identity,
@@ -852,66 +708,26 @@ impl Core {
         Ok(pin)
     }
 
-    fn upload_saved_clip(self: &Arc<Self>, j: &Job, cancel: &Cancel) -> Result<Next> {
-        cancelled(cancel)?;
-        self.saved_item(&self.data.lock(), j)?;
-        let api = self.connection()?;
-        // Only a failed read-only preflight can schedule another automatic attempt.
-        // After the first POST even a timeout may mean the server accepted the file.
-        let account = match api.identity() {
-            Ok(account) => account,
-            Err(e) if j.remote.is_none() && e.downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect() || e.is_timeout()) => return Ok(Next::Offline),
-            Err(e) => return Err(e.context("Could not confirm the original account.")),
-        };
-        ensure!(
-            !account.id.is_empty() && format!("{}|{}", api.server, account.id) == j.scope,
-            "Reconnect the original Zipline account."
-        );
-        cancelled(cancel)?;
-        if let Some(remote) = &j.remote {
-            return Ok(Next::Follow(api, remote.clone()));
-        }
-        let pin = pin_clip(&j.file)?;
-        ensure!(
-            saved_identity(&pin, j.size, j.mtime)? == j.saved_id,
-            "The saved clip was replaced or changed."
-        );
-        {
-            let _guard = self.saving.lock();
-            let mut s = self.data.lock();
-            self.saved_item(&s, j)?;
-            let current = s.jobs.iter_mut().find(|job| job.id == j.id).context("Missing upload.")?;
-            ensure!(!current.deleted && current.remote.is_none(), "Upload already accepted.");
-            current.stage = "Uploading".into();
-            self.write_library(&serde_json::to_vec(&*s)?)?;
-        }
-        self.job_event();
-        cancelled(cancel)?;
-        ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
-        let remote = api.upload(&j.file, None, cancel, self.progress(&j.id), |waiting| {
-            self.stage(&j.id, if waiting { "Retrying" } else { "Uploading" }, 0)
-        }).context("Upload unconfirmed. Check Library before retrying.")?;
-        drop(pin);
-        self.edit_job(&j.id, false, |v| v.remote = Some(remote.clone()));
-        self.save().context("Could not save the upload receipt. Check Library before retrying.")?;
-        Ok(Next::Follow(api, remote))
-    }
-
     fn execute(self: &Arc<Self>, j: &Job, cancel: &Cancel) -> Result<Next> {
-        if j.automatic {
-            return self.upload_saved_clip(j, cancel);
+        ensure!(!j.automatic, "Open the saved clip in On this PC to share it.");
+        if let Some(remote) = &j.remote {
+            if j.is_edit() || !j.options.export_only {
+                ensure!(
+                    self.data.lock().scope() == j.scope,
+                    "Reconnect the original Zipline account."
+                );
+                return Ok(Next::Follow(self.connection()?, remote.clone()));
+            }
         }
-        let managed = manual_recording(j);
+        let managed = managed_capture(j);
         // Keep the original pinned from validation through rendering and upload.
         let original_pin = if managed {
-            Some(self.pin_managed_recording(j)?)
+            Some(self.pin_managed_capture(j)?)
         } else {
             None
         };
         let o = &j.options;
         if j.is_edit() {
-            ensure!(!j.automatic, "Invalid automatic upload for an edited copy.");
             ensure!(
                 j.remote.is_some() || j.edit_lease.as_ref().is_some_and(|lease| lease.0.as_path() == j.file.as_path()),
                 "The edited copy is no longer available. Open it again."
@@ -921,7 +737,6 @@ impl Core {
             j.highlight.is_none() || (j.video && o.local && o.export_only && o.force),
             "Invalid highlight export. Reopen this recording."
         );
-        let prepared = self.prepared.lock().remove(&j.id);
         cancelled(cancel)?;
         // Recheck the actual outgoing plan even when a receipt already exists.
         // A transformed upload never authorizes cleanup without the persisted grant.
@@ -937,26 +752,14 @@ impl Core {
         } else {
             None
         };
-        if j.is_edit() {
-            if let Some(f) = &j.remote {
-                ensure!(
-                    self.data.lock().scope() == j.scope,
-                    "Reconnect the original Zipline account."
-                );
-                return Ok(Next::Follow(self.connection()?, f.clone()));
-            }
-        }
         if !o.export_only {
             ensure!(
                 self.data.lock().scope() == j.scope,
                 "Reconnect the original Zipline account."
             );
-            if let Some(f) = &j.remote {
-                return Ok(Next::Follow(self.connection()?, f.clone()));
-            }
         }
         if j.is_edit() {
-            ensure!(o.local || o.export_only, "Choose Preview edit or Save copy for an edited clip.");
+            ensure!(o.local || o.export_only, "Reopen the clip in the editor and choose Save copy or Share as new clip.");
         }
         let st = j
             .file
@@ -966,6 +769,8 @@ impl Core {
             st.is_file() && st.len() == j.size && ms(st.modified()?) == j.mtime,
             "File changed. Reimport it before sharing."
         );
+        const REPLAY_LIMIT: u64 = 95 * crate::media::MIB;
+        let replay = j.clip_kind == "replay" && !o.export_only && !j.is_edit();
         let mut source = j.file.clone();
         let mut temp = None;
         let mut public_name = j.is_edit().then(|| j.name.clone());
@@ -977,7 +782,7 @@ impl Core {
             if o.export_only || !plan.copy {
                 self.stage(
                     &j.id,
-                    if prepared.is_some() || plan.copy {
+                    if plan.copy {
                         "Saving"
                     } else {
                         "Compressing"
@@ -1012,16 +817,20 @@ impl Core {
                     p
                 };
                 let update = self.progress(&j.id);
-                let out = if let Some(sample) = prepared.filter(|_| !managed) {
-                    cancelled(cancel)?;
-                    if std::fs::hard_link(&sample.file.0, &source).is_err() {
-                        crate::media::copy_unique(&sample.file.0, &source)?
-                    }
-                    sample.output
+                let cap_edit = replay && o.preset == "original" && !plan.copy;
+                let mut out = if cap_edit && plan.estimate > REPLAY_LIMIT {
+                    self.tools.render(&j.file, &source, &replay_edit_options(o), cancel, |p| update(p))?
                 } else {
                     self.tools
                         .render(&j.file, &source, o, cancel, |p| update(p))?
                 };
+                if cap_edit && out.bytes > REPLAY_LIMIT {
+                    // Only the private job cache can be replaced here.
+                    ensure!(temp.is_some(), "Missing upload cache.");
+                    std::fs::remove_file(&source)?;
+                    out = self.tools.render(&j.file, &source, &replay_edit_options(o), cancel, |p| update(p))?;
+                    ensure!(out.bytes <= REPLAY_LIMIT, "Edited replay exceeds the upload target.");
+                }
                 self.edit_job(&j.id, true, |v| {
                     v.output_bytes = Some(out.bytes);
                     v.encoder = out.encoder;
@@ -1030,12 +839,10 @@ impl Core {
                     }
                 });
                 if o.export_only {
-                    self.ingest(vec![source.clone()], false, &j.game)?;
                     if j.highlight.is_some() {
-                        cancelled(cancel)?;
-                        if let Err(e) = self.queue_saved_clip(&source, "highlight") {
-                            self.note(&format!("Highlight saved locally. Could not queue upload. {e}"));
-                        }
+                        self.ingest_clip(&source, &j.game, crate::core::SavedClip::Highlight)?;
+                    } else {
+                        self.ingest(vec![source.clone()], false, &j.game)?;
                     }
                     self.notify(
                         "Export saved",
@@ -1043,6 +850,57 @@ impl Core {
                     );
                     return Ok(Next::Done);
                 }
+            }
+        }
+        let zp_capture = j.video
+            && !j.is_edit()
+            && !o.export_only
+            && j.remote.is_none()
+            && j.highlight.is_none()
+            && source == j.file
+            && j.file.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+            && (matches!(j.clip_kind.as_str(), "recording" | "replay" | "highlight")
+                || self.check_clip_path(&j.file, "recording").is_ok()
+                || {
+                    let state = self.data.lock();
+                    state.library.iter().any(|item| {
+                        item.id == j.library_id && item.file == j.file && item.recording
+                    })
+                });
+        if zp_capture {
+            let mixed_path = self.cache.join(format!("job-{}.mp4", j.id));
+            ensure!(!mixed_path.exists(), "Stale cache entry. Restart ZP control.");
+            let mixed_temp = Temp(mixed_path.clone());
+            let oversized = replay && j.size > REPLAY_LIMIT;
+            if oversized {
+                self.stage(&j.id, "Compressing", 0);
+            }
+            let transformed = if replay {
+                self.tools.prepare_replay_upload(&j.file, &mixed_path, cancel)?
+            } else {
+                self.tools.mix_for_upload(&j.file, &mixed_path, cancel)?
+            };
+            if transformed {
+                cancelled(cancel)?;
+                source = mixed_path;
+                temp = Some(mixed_temp);
+                let is_mp4 = j.file.extension().and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+                let original_name = j.file.file_name().and_then(|name| name.to_str());
+                public_name = Some(match (is_mp4, original_name) {
+                    (true, Some(name)) => name.to_owned(),
+                    _ => format!(
+                        "{}.mp4",
+                        safe_name(&j.file.file_stem().unwrap_or_default().to_string_lossy())
+                    ),
+                });
+                let mixed_bytes = std::fs::metadata(&source)?.len();
+                ensure!(mixed_bytes > 0, "Mixed upload empty.");
+                self.edit_job(&j.id, true, |v| {
+                    v.output_bytes = Some(mixed_bytes);
+                    v.encoder = (if oversized { "Compressed locally" } else { "Video copied" }).into();
+                });
             }
         }
         cancelled(cancel)?;
@@ -1055,7 +913,7 @@ impl Core {
         let api = self.connection()?;
         self.stage(&j.id, "Uploading", 0);
         // Hash the exact outgoing handle and keep it open while upload reopens
-        // the path for its chunks. Automatic and ordinary jobs keep their path.
+        // the path for its chunks. Other jobs keep their original path.
         let mut outgoing = if managed {
             Some(pin_clip(&source)?)
         } else {
@@ -1079,7 +937,7 @@ impl Core {
             self.progress(&j.id),
             |waiting| self.stage(&j.id, if waiting { "Retrying" } else { "Uploading" }, 0),
         )?;
-        if managed {
+        if managed || remote.processing {
             self.edit_job(&j.id, false, |v| {
                 v.remote = Some(remote.clone());
                 v.recording_digest = digest;
@@ -1092,101 +950,21 @@ impl Core {
         drop(temp);
         Ok(Next::Follow(api, remote))
     }
-    fn finish_saved_clip(&self, j: &Job, cancel: &Cancel, api: &Api, remote: &Remote) -> Result<()> {
-        let should_remove = {
-            let mut s = self.data.lock();
-            cancelled(cancel)?;
-            let index = self.saved_item(&s, j)?;
-            let pin = pin_clip(&j.file)?;
-            ensure!(
-                saved_identity(&pin, j.size, j.mtime)? == j.saved_id,
-                "Uploaded to Zipline. Local clip changed."
-            );
-            let item = &mut s.library[index];
-            ensure!(item.share.as_ref().is_none_or(|(scope, r)| scope == &j.scope && r.id == remote.id
-                && r.video_receipt == remote.video_receipt),
-                "Uploaded to Zipline. Local clip has a different share.");
-            item.share = Some((j.scope.clone(), remote.clone()));
-            item.share_original = Some(true);
-            self.may_remove_clip(&s, j, remote, index)?
-        };
-        // Even a verification retry only operates on the original, persisted receipt.
-        self.save()?;
-        self.library_event();
-        if !j.shared {
-            (self.event)("autoUploaded", json!(j.name));
-        }
-        if should_remove {
-            self.stage(&j.id, "Verifying", 100);
-            cancelled(cancel)?;
-            let pin = api.verify_saved_clip(remote, &j.file, cancel, crate::api::ClipCheck::Automatic)
-                .context("Could not verify the upload. Local copy kept. Retry to verify without uploading again.")?;
-            if self.remove_saved_clip(j, cancel, remote, pin)
-                .context("Already uploaded. Local cleanup incomplete. Retry to verify without uploading again.")?
-            {
-                self.library_event();
-                self.job_event();
-                self.notify("Saved to Library", &j.name);
-                return Ok(());
-            }
-        }
-        self.notify("Saved on this PC and in Library", &j.name);
-        Ok(())
-    }
-
-    fn may_remove_clip(&self, s: &State, j: &Job, remote: &Remote, index: usize) -> Result<bool> {
-        let current = s.jobs.iter().find(|job| job.id == j.id).context("Upload missing.")?;
-        ensure!(
-            current.automatic && !current.is_edit() && current.shared && !current.deleted && !current.local_removed
-                && current.scope == j.scope && current.file == j.file && current.library_id == j.library_id
-                && current.saved_id == j.saved_id && !remote.id.is_empty() && !remote.pending
-                && remote.size == j.size && current.remote.as_ref() == Some(remote),
-            "Upload no longer confirmed."
-        );
-        let item = &s.library[index];
-        Ok(j.remove_after_upload && current.remove_after_upload
-            && s.settings["removeAfterUpload"] == true && !item.favorite && item.name == j.name
-            && item.share.as_ref().is_some_and(|(scope, r)| scope == &j.scope && r == remote))
-    }
-
-    fn remove_saved_clip(&self, j: &Job, cancel: &Cancel, remote: &Remote, pin: File) -> Result<bool> {
-        // Serialize the short local commit with account changes, remote deletes and settings.
-        // All network I/O has finished. Remove only through the verified open handle.
-        let _config = self.config_lock.lock();
-        let _guard = self.saving.lock();
-        let mut s = self.data.lock();
-        let index = self.saved_item(&s, j)?;
-        if !self.may_remove_clip(&s, j, remote, index)? {
-            return Ok(false);
-        }
-        ensure!(
-            !s.jobs.iter().any(|other| other.id != j.id && !other.finished() && other.file == j.file)
-                && !self.samples.lock().values().any(|sample| sample.item == j.library_id),
-            "The clip is in use."
-        );
-        ensure!(saved_identity(&pin, j.size, j.mtime)? == j.saved_id, "The saved clip changed.");
-        self.write_library(&serde_json::to_vec(&*s)?)?;
-        cancelled(cancel)?;
-        ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
-        crate::api::remove_verified_clip(pin)?;
-        ensure!(!j.file.try_exists()?, "Local copy is still present.");
-        s.library.remove(index);
-        for job in &mut s.jobs {
-            if job.id == j.id {
-                job.local_removed = true;
-            } else if job.highlight.is_some() && job.output.as_ref() == Some(&j.file) {
-                job.output = None;
-            }
-        }
-        drop(s);
-        if j.library_id.len() == 32 && j.library_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let _ = std::fs::remove_file(self.cache.join(format!("{}.jpg", j.library_id)));
-        }
-        // complete() immediately persists the final state and emits the transfer status.
-        Ok(true)
-    }
-
     fn follow(&self, j: &Job, cancel: &Cancel, api: Api, mut remote: Remote) -> Result<()> {
+        if remote.processing {
+            // Keep the accepted file ID across interrupts. A retry only polls,
+            // never repeats the upload or shares an unfinished video.
+            self.stage(&j.id, "Processing", 100);
+            for attempt in 0..720 {
+                cancelled(cancel)?;
+                if let Some(ready) = api.published(&remote)? {
+                    remote = ready;
+                    break;
+                }
+                pause(if attempt < 12 { 2500 } else { 10000 }, cancel)?;
+            }
+            ensure!(!remote.processing, "Still processing on Zipline. Retry to recheck this upload.");
+        }
         if remote.pending {
             self.stage(&j.id, "Assembling", 100);
             for _ in 0..120 {
@@ -1217,19 +995,15 @@ impl Core {
         }
         self.save()?;
         self.job_event();
-        if j.automatic {
-            return self.finish_saved_clip(j, cancel, &api, &remote);
-        }
         if !j.shared {
             let mode = {
                 let mut s = self.data.lock();
                 cancelled(cancel)?;
-                // execute() records output_bytes on the live job when it renders
-                // a separate upload. The worker's original job snapshot predates that.
                 if !j.is_edit() {
                     let original = s.jobs.iter().find(|job| job.id == j.id)
-                        .map(|job| job.output_bytes.is_none() && job.highlight.is_none()
-                            && !job.options.export_only && remote.size == job.size);
+                        .map(|job| job.output_bytes.is_none() && job.upload_digest.is_none()
+                            && job.highlight.is_none() && !job.options.export_only
+                            && remote.size == job.size);
                     if let Some(item) = s
                         .library
                         .iter_mut()
@@ -1256,7 +1030,7 @@ impl Core {
             }
             (self.event)("uploaded", json!(j.name));
         }
-        if manual_recording(j) {
+        if managed_capture(j) {
             self.finish_shared_recording(j, cancel, &api, &remote)?;
         }
         if !j.video || !remote.kind.starts_with("video/") {
@@ -1264,38 +1038,29 @@ impl Core {
             return Ok(());
         }
         self.stage(&j.id, "Checking preview", 100);
-        let mut addon = true;
         let mut status = "unconfirmed".to_owned();
         for n in 0..100 {
             cancelled(cancel)?;
             status = api
-                .preview(&remote, &mut addon)
+                .preview(&remote)
                 .unwrap_or_else(|_| "unconfirmed".into());
             cancelled(cancel)?;
             self.edit_job(&j.id, false, |v| v.preview = status.clone());
-            if !matches!(status.as_str(), "processing" | "unconfirmed") {
+            // The link is already available here. Only a server that explicitly
+            // reports an active preview job needs further status checks.
+            if status != "processing" {
                 break;
             }
             if n == 0 {
                 self.notify("Link ready · checking preview", &j.name)
             }
-            if n == 0 || n % 10 == 0 {
-                self.stage(
-                    &j.id,
-                    if status == "processing" {
-                        "Processing"
-                    } else {
-                        "Checking preview"
-                    },
-                    100,
-                )
+            if n % 10 == 0 {
+                self.stage(&j.id, "Processing", 100)
             }
             pause(if n < 5 { 4000 } else { 10000 }, cancel)?;
         }
         let msg = match status.as_str() {
-            "ready" => "Preview ready",
-            "direct" => "Direct MP4 ready",
-            "published" => "Published MP4 ready",
+            "ready" | "direct" | "published" => "Your video is ready",
             "failed" => "Preview failed · link available",
             "unavailable" => "Link ready · preview unavailable",
             _ => "Link ready · preview unconfirmed",
@@ -1421,126 +1186,65 @@ mod tests {
     }
 
     #[test]
-    fn only_generated_direct_children_can_be_queued() -> Result<()> {
+    fn imports_cannot_gain_cleanup_by_name_or_directory() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (app, recording, _, _) = recording(dir.path())?;
+        let (app, item, _, _) = recording(dir.path())?;
         let name = "Game replay 2026-12-26 20-10-00 abcde.mp4";
-        let replay = app.clips.join(name);
-        let other = app.exports.join(name);
-        let nested = app.clips.join("sub").join(name);
-        fs::create_dir(app.clips.join("sub"))?;
-        for file in [&replay, &other, &nested] {
-            fs::write(file, b"saved")?;
-            app.ingest(vec![file.clone()], true, "")?;
-        }
+        let file = app.clips.join(name);
+        fs::write(&file, b"imported")?;
+        let added = app.ingest(vec![file.clone()], false, "Game")?;
+        let imported = app.local(added[0]["id"].as_str().unwrap())?;
+        assert!(imported.capture_kind().is_none());
+        assert_eq!(item.capture_kind(), Some("recording"));
+        assert!(app.check_clip_path(&file, "replay").is_ok());
+        assert!(app.check_clip_path(&file, "highlight").is_err());
+        assert!(app.check_clip_path(&item.file, "replay").is_err());
         assert!(app.data.lock().jobs.is_empty());
-        assert!(app.queue_saved_clip(&recording.file, "replay").is_err());
-        assert!(app.queue_saved_clip(&other, "replay").is_err());
-        assert!(app.queue_saved_clip(&nested, "replay").is_err());
-        assert!(app.queue_saved_clip(&replay, "recording").is_err());
-        assert!(app.queue_saved_clip(&replay, "highlight").is_err());
-        let alias = app.clips.join("Other replay 2026-12-26 20-10-00 abcde.mp4");
-        fs::hard_link(&replay, &alias)?;
-        assert!(app.queue_saved_clip(&replay, "replay").is_err());
-        fs::remove_file(alias)?;
-        app.data.lock().settings["autoUpload"] = json!(false);
-        app.queue_saved_clip(&replay, "replay")?;
-        assert!(app.data.lock().jobs.is_empty());
-        app.data.lock().settings["autoUpload"] = json!(true);
-        fs::write(&replay, b"changed")?;
-        assert!(app.queue_saved_clip(&replay, "replay").is_err());
-        assert!(app.data.lock().jobs.is_empty());
-        assert_eq!(fs::read(recording.file)?, b"clip");
         Ok(())
     }
 
     #[test]
-    fn automatic_highlight_uses_the_rendered_copy_and_original_account() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (app, item, info, request) = recording(dir.path())?;
-        let account = "https://example.test|alice";
-        app.data.lock().last_scope = account.into();
-        app.queue_highlights(&item, &info, &request)?;
-        let output = app.exports.join(format!("Session - Highlight 01 {}.mp4", uid()));
-        fs::write(&output, b"highlight")?;
-        app.ingest(vec![output.clone()], false, "")?;
-        assert!(app.queue_saved_clip(&output, "highlight").is_err());
-        {
-            let mut s = app.data.lock();
-            let export = s.jobs.last_mut().unwrap();
-            export.stage = "Compressing".into();
-            export.output_bytes = Some(9);
-            export.saved_export(&output);
-            assert_eq!(export.stage, "Saving");
-            s.last_scope = "https://example.test|bob".into();
-        }
-        assert!(app.queue_saved_clip(&output, "highlight").is_err());
-        app.data.lock().last_scope = account.into();
-        app.queue_saved_clip(&output, "highlight")?;
-        app.queue_saved_clip(&output, "highlight")?;
-        let saved: State = serde_json::from_slice(&fs::read(app.home.join("library.json"))?)?;
-        assert_eq!(saved.jobs.len(), 3);
-        let j = &saved.jobs[0];
-        assert_eq!(j.file, output);
-        assert_eq!(j.scope, account);
-        assert_eq!(j.stage, "Waiting for account");
-        assert!(j.automatic && j.remove_after_upload && !j.local_removed);
-        assert!(!j.options.local && !j.options.export_only);
-        assert_ne!(j.library_id, item.id);
-        assert_eq!(j.view(account)["libraryId"], j.library_id);
-        assert_eq!(fs::read(item.file)?, b"clip");
-        Ok(())
-    }
-
-    #[test]
-    fn cleanup_requires_live_ownership_receipt_settings_and_unchanged_file() -> Result<()> {
+    fn new_capture_and_highlight_are_local_until_shared() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (app, _, _, _) = recording(dir.path())?;
-        let path = app.clips.join("Game replay 2026-12-26 20-10-00 abcde.mp4");
-        fs::write(&path, b"saved")?;
-        app.ingest(vec![path.clone()], false, "")?;
-        {
-            let mut s = app.data.lock();
-            s.settings["server"] = json!("https://example.test");
-            s.user = Some(crate::api::Account { id: "alice".into(), name: "Alice".into() });
+        app.data.lock().settings["autoUpload"] = json!(true);
+        for (file, kind, expected) in [
+            (app.clips.join("Game replay 2026-12-26 20-10-00 abcde.mp4"), crate::core::SavedClip::Replay, "replay"),
+            (app.exports.join(format!("Video - Highlight 01 {}.mp4", uid())), crate::core::SavedClip::Highlight, "highlight"),
+        ] {
+            fs::write(&file, b"generated")?;
+            app.ingest(vec![file.clone()], true, "")?;
+            app.ingest_clip(&file, "Game", kind)?;
+            app.ingest(vec![file.clone()], true, "")?;
+            let saved: State = serde_json::from_slice(&fs::read(app.home.join("library.json"))?)?;
+            let linked = saved.library.iter().find(|f| f.file == file).unwrap();
+            assert_eq!(linked.capture_kind(), Some(expected));
+            assert!(saved.jobs.is_empty() && linked.share.is_none());
+            assert!(app.check_clip_path(&file, expected).is_ok());
+            fs::write(&file, b"different contents")?;
+            app.ingest(vec![file.clone()], false, "")?;
+            let state = app.data.lock();
+            assert!(state.library.iter().find(|f| f.file == file).unwrap().capture_kind().is_none());
         }
-        app.queue_saved_clip(&path, "replay")?;
-        let j = app.data.lock().jobs[0].clone();
-        let mut r = Remote {
-            id: "remote".into(), name: "clip.mp4".into(), kind: "video/mp4".into(),
-            size: 5, pending: false, raw: String::new(), url: String::new(),
-            video_receipt: None,
-        };
-        {
-            let mut s = app.data.lock();
-            let index = app.saved_item(&s, &j)?;
-            assert!(app.may_remove_clip(&s, &j, &r, index).is_err());
-            s.jobs[0].shared = true;
-            s.jobs[0].remote = Some(r.clone());
-            s.library[index].share = Some((j.scope.clone(), r.clone()));
-            assert!(app.may_remove_clip(&s, &j, &r, index)?);
-            r.pending = true;
-            assert!(app.may_remove_clip(&s, &j, &r, index).is_err());
-            r.pending = false;
-            s.library[index].favorite = true;
-            assert!(!app.may_remove_clip(&s, &j, &r, index)?);
-            s.library[index].favorite = false;
-            s.settings["removeAfterUpload"] = json!(false);
-            assert!(!app.may_remove_clip(&s, &j, &r, index)?);
-            s.settings["removeAfterUpload"] = json!(true);
-            s.library[index].id = uid();
-            assert!(app.saved_item(&s, &j).is_err());
-            s.library[index].id = j.library_id.clone();
-            s.user.as_mut().unwrap().id = "bob".into();
-            assert!(app.saved_item(&s, &j).is_err());
-        }
-        let old = path.with_extension("old");
-        fs::rename(&path, &old)?;
-        fs::write(&path, b"other")?;
-        File::options().write(true).open(&path)?.set_modified(old.metadata()?.modified()?)?;
-        assert_ne!(saved_identity(&pin_clip(&path)?, j.size, j.mtime)?, j.saved_id);
-        assert_eq!(fs::read(&path)?, b"other");
         Ok(())
+    }
+
+    #[test]
+    fn only_explicit_local_shares_may_remove_captures() {
+        for kind in ["recording", "replay", "highlight"] {
+            let mut j = Job { clip_kind: kind.into(), ..Default::default() };
+            assert!(!managed_capture(&j));
+            j.remove_after_upload = true;
+            assert!(managed_capture(&j));
+            j.options.export_only = true;
+            assert!(!managed_capture(&j));
+            j.options.export_only = false;
+            j.automatic = true;
+            assert!(!managed_capture(&j));
+            j.automatic = false;
+            j.library_id = "edit-foo".into();
+            assert!(!managed_capture(&j));
+        }
     }
 
     #[test]
@@ -1561,6 +1265,7 @@ mod tests {
             assert_eq!(job.name, format!("Session - Highlight {number:02}.mp4"));
             assert_eq!(job.file, item.file);
             assert!(job.output.is_none() && job.scope.is_empty());
+            assert!(!job.remove_after_upload && !job.automatic);
             let o = &job.options;
             assert!(o.local && o.export_only && o.force);
             assert_eq!(o.start, [2., 4.][i]);
@@ -1635,5 +1340,23 @@ mod tests {
         assert_eq!(state.jobs[0].id, "existing");
         assert_eq!(fs::read(app.home.join("library.json"))?, before);
         Ok(())
+    }
+
+    #[test]
+    fn replay_budget_preserves_user_edits() {
+        let options = Options {
+            start: 17.,
+            end: Some(98.),
+            audio: Some(vec![1, 3]),
+            volumes: [("3".into(), 45)].into_iter().collect(),
+            local: true,
+            preset: "original".into(),
+            ..Default::default()
+        };
+        let capped = replay_edit_options(&options);
+        assert!(capped.force && capped.local && capped.preset == "discord");
+        assert_eq!(capped.audio, options.audio);
+        assert_eq!(capped.volumes, options.volumes);
+        assert_eq!((capped.start, capped.end), (options.start, options.end));
     }
 }

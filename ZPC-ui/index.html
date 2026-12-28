@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; media-src 'self'; object-src 'none'; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; media-src 'self'; object-src 'none'; connect-src http://zipline.localhost/media/mix/; frame-src 'none'; form-action 'none'; base-uri 'none'">
 <title>ZP control</title>
 <link rel="icon" href="/mark.svg">
 <link rel="stylesheet" href="/app.css">
@@ -32,5 +32,6 @@
 <div id="drop" hidden><div><i data-icon="folder-plus"></i><h2>Add to library</h2><p>Drop files here to review them before sharing.</p></div></div>
 <script src="/icons.js"></script>
 <script src="/plan.js"></script>
+<script src="/mixer.js"></script>
 <script src="/app.js"></script>
 </body></html>

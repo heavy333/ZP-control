@@ -25,11 +25,11 @@ Quit from the tray. For the installed edition, use **Windows Settings > Apps > I
 
 Open **Capture**. Recording is off until you start it. The microphone is enabled by default for both replay and manual recording. Clear it in the section you use if you want to leave your voice out, then select **Save changes**.
 
-Open a game and press **Ctrl+Shift+F8**. Play for a few seconds, then press **Ctrl+Shift+F10**. A sound confirms the save. While offline, open **On this PC** to see it. Press **Ctrl+Shift+F9** to stop replay.
+Open a game and press **Ctrl+Shift+F8**. Play for a few seconds, then press **Ctrl+Shift+F10**. A sound confirms the save. Open **On this PC** to see it. Press **Ctrl+Shift+F9** to stop replay.
 
 ## Connect Zipline
 
-In **Settings > Sharing**, review automatic upload and removal of verified copies. Clips saved while offline can upload when you sign in. To leave a queued clip on your PC, cancel its pending transfer first.
+Your clips stay on this PC when you connect. Open a clip to trim the video, mute tracks and adjust volume. Choose **Share on Zipline** when you’re ready. To keep the original after sharing, turn off **Remove local clips after verification** under **Settings > Sharing**.
 
 Open **Settings > Account**, enter your server address and API token, then connect. Leave the optional public link address empty if you use the same domain for sharing. **Library** shows your Zipline files.
 

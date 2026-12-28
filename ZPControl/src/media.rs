@@ -66,11 +66,22 @@ pub fn run(
 }
 
 pub fn run_with_input(
+    cmd: Command,
+    timeout: u64,
+    cancel: &Cancel,
+    progress: impl Fn(f64) + Send + Sync,
+    input: Option<&(dyn Fn(&mut ChildStdin) -> std::io::Result<()> + Sync)>,
+) -> Result<Vec<u8>> {
+    run_piped(cmd, timeout, cancel, progress, input, None)
+}
+
+fn run_piped(
     mut cmd: Command,
     timeout: u64,
     cancel: &Cancel,
     progress: impl Fn(f64) + Send + Sync,
     input: Option<&(dyn Fn(&mut ChildStdin) -> std::io::Result<()> + Sync)>,
+    binary_bytes: Option<usize>,
 ) -> Result<Vec<u8>> {
     cancelled(cancel)?;
     let mut child = cmd
@@ -100,6 +111,14 @@ pub fn run_with_input(
             data
         });
         let reader = s.spawn(move || {
+            // PCM can contain arbitrary newlines and has a known, hard size limit.
+            if let Some(size) = binary_bytes {
+                let mut out = Vec::with_capacity(size + 1);
+                if stdout.take(size as u64 + 1).read_to_end(&mut out).is_err() {
+                    out.clear();
+                }
+                return out;
+            }
             let mut out = Vec::new();
             let mut line = Vec::new();
             while let Ok(n) = stdout.read_until(b'\n', &mut line) {
@@ -205,6 +224,32 @@ impl Options {
         self.volumes.get(&stream.to_string()).copied().unwrap_or(100)
     }
 }
+
+// Keep each fader independent of the number of open devices. Sum in float,
+// then catch overlapping peaks near -1 dBFS without boosting quieter audio.
+// Compensate for the limiter's lookahead so the mix stays in sync with video.
+fn stereo_mix(tracks: impl ExactSizeIterator<Item = (u64, u8)>) -> String {
+    let count = tracks.len();
+    let mut filter = String::new();
+    for (j, (id, level)) in tracks.enumerate() {
+        filter.push_str(&format!(
+            "[0:{id}]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo"
+        ));
+        if level != 100 {
+            filter.push_str(&format!(",volume={level}/100"));
+        }
+        filter.push_str(&format!("[a{j}];"));
+    }
+    for j in 0..count {
+        filter.push_str(&format!("[a{j}]"));
+    }
+    filter.push_str(&format!(
+        "amix=inputs={count}:duration=longest:normalize=0,\
+         alimiter=limit=0.891:attack=5:release=50:level=0:latency=1[mix]"
+    ));
+    filter
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
@@ -467,6 +512,54 @@ impl Tools {
             audio,
         })
     }
+    // A window contains one block of interleaved stereo PCM per track in
+    // probe order. Keep the tracks separate even when a fader is currently
+    // muted, so changing the mix never needs a second decode.
+    pub fn monitor_audio(
+        &self,
+        file: &Path,
+        start: u32,
+        seconds: u32,
+        count: usize,
+        cancel: &Cancel,
+    ) -> Result<Vec<u8>> {
+        ensure!((1..=16).contains(&count), "Invalid audio track count.");
+        ensure!((1..=6).contains(&seconds) && start <= 7 * 86400, "Invalid audio window.");
+        let frames = seconds * 48_000;
+        let size = count * frames as usize * 4;
+        // Start slightly early so the resampler and compressed codecs have
+        // their history at a boundary. Trim by sample, including leading and
+        // trailing silence for delayed tracks and devices that stopped early.
+        let pre = if start == 0 { 0 } else { 12_000 };
+        let end = pre + frames;
+        let mut filter = String::new();
+        for i in 0..count {
+            filter.push_str(&format!(
+                "[0:a:{i}]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+                 apad=whole_len={end},atrim=start_sample={pre}:end_sample={end},asetpts=N/SR/TB[a{i}];"
+            ));
+        }
+        for i in 0..count {
+            filter.push_str(&format!("[a{i}]"));
+        }
+        filter.push_str(&format!("concat=n={count}:v=0:a=1[out]"));
+        let mut c = self.ffmpeg();
+        c.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS])
+            .args(["-threads", "1", "-filter_complex_threads", "1"])
+            .arg("-ss")
+            .arg((start as f64 - pre as f64 / 48_000.).to_string())
+            .arg("-t")
+            .arg((end as f64 / 48_000. + 0.25).to_string())
+            .arg("-i")
+            .arg(file)
+            .arg("-filter_complex")
+            .arg(filter)
+            .args(["-map", "[out]", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]);
+        let pcm = run_piped(c, 15, cancel, |_| {}, None, Some(size))?;
+        cancelled(cancel)?;
+        ensure!(pcm.len() == size, "Incomplete audio window.");
+        Ok(pcm)
+    }
     pub fn waveform(&self, file: &Path, index: u64, cancel: &Cancel) -> Result<Vec<u8>> {
         const RATE: u64 = 48_000;
         const MAX_BINS: u64 = 3072;
@@ -668,22 +761,7 @@ impl Tools {
                         c.arg("-af").arg(format!("volume={}/100", o.volume(id)));
                     }
                 } else {
-                    // Apply levels before amix. Its normalized weights would cancel a
-                    // common gain change across the selected tracks.
-                    let mut filter = String::new();
-                    for (j, &id) in p.tracks.iter().enumerate() {
-                        filter.push_str(&format!(
-                            "[0:{id}]aresample=async=1:first_pts=0,aformat=channel_layouts=stereo,volume={}/100[a{j}];",
-                            o.volume(id)
-                        ));
-                    }
-                    for j in 0..p.tracks.len() {
-                        filter.push_str(&format!("[a{j}]"));
-                    }
-                    filter.push_str(&format!(
-                        "amix=inputs={}:duration=longest:dropout_transition=0:normalize=1[mix]",
-                        p.tracks.len()
-                    ));
+                    let filter = stereo_mix(p.tracks.iter().map(|&id| (id, o.volume(id))));
                     c.arg("-filter_complex").arg(filter).args(["-map", "[mix]"]);
                 }
                 c.args(["-c:a", "aac", "-b:a"])
@@ -741,6 +819,158 @@ impl Tools {
         Err(anyhow!(
             "Could not meet this size target. Shorten the clip or raise the limit."
         ))
+    }
+
+    pub fn prepare_replay_upload(
+        &self,
+        file: &Path,
+        destination: &Path,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        const LIMIT: u64 = 95 * MIB;
+        cancelled(cancel)?;
+        ensure!(!destination.try_exists()?, "Destination already exists.");
+        let info = self.probe(file, cancel)?;
+        ensure!(
+            info.duration.is_finite()
+                && info.duration > 0.0
+                && info.width > 0
+                && info.height > 0,
+            "No readable video duration or dimensions."
+        );
+        ensure!(info.size > 0, "Source file is empty.");
+        let verify = |path: &Path, audio: usize| -> Result<()> {
+            cancelled(cancel)?;
+            let saved = self.probe(path, cancel)?;
+            ensure!(
+                !saved.video.is_empty()
+                    && saved.audio.len() == audio
+                    && saved.audio.iter().all(|track| {
+                        track.codec == "aac" && track.channels == 2
+                    })
+                    && saved.duration.is_finite()
+                    && saved.duration > 0.0
+                    && saved.duration >= (info.duration - 0.7).max(0.01)
+                    && saved.size > 0
+                    && saved.size <= LIMIT,
+                "Replay upload failed verification."
+            );
+            cancelled(cancel)
+        };
+        let render = |path: &Path, created: &mut bool| -> Result<()> {
+            cancelled(cancel)?;
+            ensure!(!path.try_exists()?, "Destination already exists.");
+            self.render(
+                file,
+                path,
+                &Options {
+                    preset: "discord".into(),
+                    encoder: "auto".into(),
+                    force: true,
+                    ..Default::default()
+                },
+                cancel,
+                |_| {},
+            )?;
+            *created = true;
+            verify(path, usize::from(!info.audio.is_empty()))
+        };
+        let mut created = false;
+        let result = (|| -> Result<bool> {
+            if info.size > LIMIT {
+                render(destination, &mut created)?;
+                return Ok(true);
+            }
+            if !self.mix_for_upload(file, destination, cancel)? {
+                cancelled(cancel)?;
+                return Ok(false);
+            }
+            created = true;
+            let size = fs::metadata(destination)?.len();
+            if size <= LIMIT {
+                verify(destination, 1)?;
+                return Ok(true);
+            }
+            cancelled(cancel)?;
+            fs::remove_file(destination)?;
+            created = false;
+            render(destination, &mut created)?;
+            Ok(true)
+        })();
+        if result.is_err() && created {
+            let _ = fs::remove_file(destination);
+        }
+        result
+    }
+
+    pub fn mix_for_upload(
+        &self,
+        file: &Path,
+        destination: &Path,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        cancelled(cancel)?;
+        let info = self.probe(file, cancel)?;
+        ensure!(
+            info.duration.is_finite()
+                && info.duration > 0.0
+                && info.width > 0
+                && info.height > 0,
+            "No readable video duration or dimensions."
+        );
+        if info.audio.len() <= 1 {
+            return Ok(false);
+        }
+        ensure!(!destination.try_exists()?, "Destination already exists.");
+        let tmp = Temp(destination.with_file_name(format!(".zipline-{}.mp4", Uuid::new_v4())));
+        let filter = stereo_mix(info.audio.iter().map(|a| (a.index, 100)));
+        let mut c = self.ffmpeg();
+        c.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i"])
+            .arg(file)
+            .arg("-map")
+            .arg(format!("0:{}", info.vindex))
+            .args(["-c:v", "copy", "-filter_complex"])
+            .arg(filter)
+            .args([
+                "-map",
+                "[mix]",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "256k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-movflags",
+                "+faststart",
+                "-n",
+            ])
+            .arg(&tmp.0);
+        run(c, 86400, cancel, |_| {})?;
+        let verify = self.probe(&tmp.0, cancel)?;
+        ensure!(
+            verify.video == info.video
+                && !verify.video.is_empty()
+                && verify.audio.len() == 1
+                && verify.audio[0].channels == 2
+                && verify.audio[0].codec == "aac"
+                && verify.duration.is_finite()
+                && verify.duration > 0.0
+                && (verify.duration - info.duration).abs() <= 0.7
+                && verify.duration >= (info.duration - 0.7).max(0.01),
+            "Upload mix failed verification."
+        );
+        cancelled(cancel)?;
+        ensure!(!destination.try_exists()?, "Destination already exists.");
+        if fs::hard_link(&tmp.0, destination).is_err() {
+            copy_unique(&tmp.0, destination)?;
+        }
+        Ok(true)
     }
 }
 
@@ -1009,6 +1239,50 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn live_audio_keeps_independent_tracks_on_the_video_clock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("monitor.mp4");
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        let mut c = tools.ffmpeg();
+        c.args(["-f", "lavfi", "-i", "color=s=32x32:r=10:d=6",
+                "-f", "lavfi", "-i", "sine=frequency=400:duration=1:sample_rate=48000",
+                "-f", "lavfi", "-i", "sine=frequency=900:duration=6:sample_rate=48000",
+                "-itsoffset", "2.5", "-f", "lavfi", "-i", "sine=frequency=1200:duration=1",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-n"])
+            .arg(&source);
+        run(c, 60, &cancel, |_| {})?;
+        let bytes = 48_000 * 4;
+        let first = tools.monitor_audio(&source, 0, 2, 3, &cancel)?;
+        let second = tools.monitor_audio(&source, 2, 2, 3, &cancel)?;
+        let reference = tools.monitor_audio(&source, 0, 4, 3, &cancel)?;
+        assert_eq!(first.len(), bytes * 6);
+        let audible = |buf: &[u8]| buf.chunks_exact(4).any(|s| {
+            i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 200
+        });
+        assert!(audible(&first[..bytes]));
+        assert!(!audible(&first[4 * bytes..]));
+        assert!(!audible(&second[..2 * bytes]));
+        assert!(audible(&second[2 * bytes..4 * bytes]));
+        assert!(!audible(&second[4 * bytes..4 * bytes + bytes / 4]));
+        assert!(audible(&second[5 * bytes..]));
+        // A seek at the window boundary must not insert a gap or play old audio.
+        let track = &second[2 * bytes..4 * bytes - bytes / 8];
+        let full = &reference[6 * bytes..6 * bytes + track.len()];
+        let diff = track.chunks_exact(2).zip(full.chunks_exact(2)).map(|(a, b)| {
+            i16::from_le_bytes([a[0], a[1]]).abs_diff(i16::from_le_bytes([b[0], b[1]]))
+        }).max().unwrap_or_default();
+        assert!(diff <= 4, "audio changed at the splice by {diff}");
+        assert!(tools.monitor_audio(&source, 0, 0, 1, &cancel).is_err());
+        assert!(tools.monitor_audio(&source, 0, 7, 1, &cancel).is_err());
+        assert!(tools.monitor_audio(&source, 0, 2, 17, &cancel).is_err());
+        assert!(tools.monitor_audio(&source, u32::MAX, 1, 1, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(tools.monitor_audio(&source, 0, 2, 3, &cancel).is_err());
+        Ok(())
+    }
+    #[test]
     fn waveform_parser_precision_and_missing_tail() -> Result<()> {
         let cancel = Cancel::default();
         let text = b"frame:0    pts:0       pts_time:0\nlavfi.astats.Overall.Peak_level=-inf\nframe:1    pts:1024    pts_time:0.0213333\nlavfi.astats.Overall.Peak_level=-18.063656\nframe:2    pts:2048    pts_time:0.0426667\nlavfi.astats.Overall.Peak_level=-6.020600\n";
@@ -1079,10 +1353,10 @@ mod tests {
         let mut reference = [0.; 2];
         for (label, ids, levels, signal) in [
             ("mix", vec![1, 2], vec![], [1., 1.]),
-            ("single", vec![2], vec![], [0., 2.]),
+            ("single", vec![2], vec![], [0., 1.]),
             ("mute", vec![], vec![], [0., 0.]),
             ("adjusted", vec![2, 1], vec![(1, 25), (2, 75)], [0.25, 0.75]),
-            ("quiet", vec![2], vec![(2, 25)], [0., 0.5]),
+            ("quiet", vec![2], vec![(2, 25)], [0., 0.25]),
             ("zero", vec![1, 2], vec![(1, 0), (2, 0)], [0., 0.]),
         ] {
             let out = dir.path().join(format!("{label}.mp4"));
@@ -1135,6 +1409,480 @@ mod tests {
             }
         }
         assert_eq!(bytes, fs::read(src)?);
+        Ok(())
+    }
+
+    fn synthetic_tracks(dir: &Path, tracks: usize, active: &[usize]) -> Result<PathBuf> {
+        let src = dir.join(format!("{tracks}-tracks.mp4"));
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        let mut c = tools.ffmpeg();
+        c.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x64:r=10:d=2",
+        ]);
+        for track in 0..tracks {
+            let input = if active.contains(&track) {
+                format!(
+                    "sine=frequency={}:duration=2:sample_rate=48000",
+                    300 + track * 200
+                )
+            } else {
+                "anullsrc=r=48000:cl=stereo:d=2".into()
+            };
+            c.args(["-f", "lavfi", "-i"]).arg(&input);
+        }
+        c.args(["-map", "0:v"]);
+        for track in 0..tracks {
+            c.arg("-map").arg(format!("{}:a", track + 1));
+        }
+        // Captured tracks are stereo, including silent devices. Use the same
+        // channel layout for gain comparisons with a copied solo AAC stream.
+        c.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-n",
+        ])
+        .arg(&src);
+        run(c, 60, &cancel, |_| {})?;
+        Ok(src)
+    }
+
+    fn tone_levels(tools: &Tools, file: &Path, tracks: usize, cancel: &Cancel) -> Result<Vec<f64>> {
+        let mut c = tools.ffmpeg();
+        c.arg("-i").arg(file).args([
+            "-ss", "0.5", "-t", "1", "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le",
+            "pipe:1",
+        ]);
+        let raw = run(c, 30, cancel, |_| {})?;
+        let pcm: Vec<_> = raw
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]) as f64)
+            .collect();
+        anyhow::ensure!(!pcm.is_empty(), "No decoded audio samples.");
+        Ok((0..tracks)
+            .map(|track| {
+                let frequency = 300. + track as f64 * 200.;
+                let (mut sine, mut cosine) = (0., 0.);
+                for (i, sample) in pcm.iter().enumerate() {
+                    let angle = std::f64::consts::TAU * i as f64 * frequency / 48000.;
+                    sine += *sample * angle.sin();
+                    cosine += *sample * angle.cos();
+                }
+                (sine * sine + cosine * cosine).sqrt() / pcm.len() as f64
+            })
+            .collect())
+    }
+
+    #[test]
+    fn mix_limits_overlaps_without_changing_quiet_parts_or_timing() -> Result<()> {
+        let tools = Tools::from_dir(Path::new(""));
+        let mut c = tools.ffmpeg();
+        // Two identical devices. The left channel overloads for 200 ms, and
+        // the right channel marks the exact 100 ms position with an impulse.
+        c.args([
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(between(t,0.2,0.4),0.7,0.02)*sin(2*PI*1000*t)|\
+             if(eq(n,4800),0.2,0)':s=48000:d=1,asplit=2[out0][out1]",
+            "-filter_complex",
+        ])
+        .arg(stereo_mix([(0, 100), (1, 100)].into_iter()))
+        .args(["-map", "[mix]", "-f", "f32le", "pipe:1"]);
+        let raw = run(c, 30, &Cancel::default(), |_| {})?;
+        assert_eq!(raw.len(), 48_000 * 8);
+        let mut peak = 0f32;
+        for (i, frame) in raw.chunks_exact(8).enumerate() {
+            let l = f32::from_le_bytes(frame[..4].try_into()?);
+            let r = f32::from_le_bytes(frame[4..].try_into()?);
+            assert!(l.is_finite() && l.abs() <= 0.892);
+            peak = peak.max(l.abs());
+            let marker = if i == 4800 { 0.4 } else { 0. };
+            assert!((r - marker).abs() < 0.0001, "unexpected right sample at {i}");
+            if i == 12 || i == 36_012 {
+                assert!((l - 0.04).abs() < 0.0001, "unexpected quiet gain at {i}");
+            }
+        }
+        assert!(peak > 0.88);
+        Ok(())
+    }
+
+    #[test]
+    fn silent_devices_do_not_change_game_level() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tools = Tools::from_dir(Path::new(""));
+        let cancel = Cancel::default();
+        for count in [2, 4, 8] {
+            let src = synthetic_tracks(dir.path(), count, &[0])?;
+            let solo = dir.path().join(format!("solo-{count}.mp4"));
+            tools.render(
+                &src,
+                &solo,
+                &Options {
+                    audio: Some(vec![1]),
+                    ..preset("original")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            let reference = tone_levels(&tools, &solo, 1, &cancel)?[0];
+            assert!(reference > 100.);
+            let upload = dir.path().join(format!("upload-{count}.mp4"));
+            assert!(tools.prepare_replay_upload(&src, &upload, &cancel)?);
+            let edit = dir.path().join(format!("edit-{count}.mp4"));
+            tools.render(
+                &src,
+                &edit,
+                &Options {
+                    volumes: [("1".to_owned(), 25)].into_iter().collect(),
+                    ..preset("original")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            for (file, gain) in [(&upload, 1.), (&edit, 0.25)] {
+                let measured = tone_levels(&tools, file, 1, &cancel)?[0] / reference;
+                assert!(
+                    (measured - gain).abs() < 0.03,
+                    "{count} tracks at gain {gain} produced {measured}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_waveforms_cover_three_and_eight_tracks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        for tracks in [3, 8] {
+            let active: Vec<_> = (0..tracks)
+                .filter(|track| *track % 2 == 0)
+                .collect();
+            let src = synthetic_tracks(dir.path(), tracks, &active)?;
+            let info = tools.probe(&src, &cancel)?;
+            assert_eq!(info.audio.len(), tracks);
+            for (track, audio) in info.audio.iter().enumerate() {
+                let peaks = tools.waveform(&src, audio.index, &cancel)?;
+                if active.contains(&track) {
+                    assert!(peaks.iter().any(|&peak| peak > 16), "track {track}");
+                } else {
+                    assert!(peaks.iter().all(|&peak| peak == 0), "track {track}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_renders_cover_levels_mutes_and_size_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        for tracks in [3, 4, 8] {
+            let active: Vec<_> = (0..tracks).collect();
+            let src = synthetic_tracks(dir.path(), tracks, &active)?;
+            let info = tools.probe(&src, &cancel)?;
+            let ids: Vec<_> = info.audio.iter().map(|audio| audio.index).collect();
+            let levels: BTreeMap<_, _> = ids
+                .iter()
+                .enumerate()
+                .map(|(track, id)| (id.to_string(), if track == 0 { 25 } else { 75 }))
+                .collect();
+            let out = dir.path().join(format!("levels-{tracks}.mp4"));
+            tools.render(
+                &src,
+                &out,
+                &Options {
+                    audio: Some(ids.clone()),
+                    volumes: levels,
+                    ..preset("original")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            let saved = tools.probe(&out, &cancel)?;
+            assert_eq!(saved.audio.len(), 1);
+            assert_eq!(saved.audio[0].channels, 2);
+            assert_eq!(saved.video, info.video);
+            assert_eq!((saved.width, saved.height), (info.width, info.height));
+            assert!((saved.duration - info.duration).abs() <= 0.7);
+            let measured = tone_levels(&tools, &out, tracks, &cancel)?;
+            for track in 1..tracks {
+                let ratio = measured[track] / measured[0];
+                assert!(
+                    (ratio - 3.).abs() < 0.5,
+                    "{tracks}-track level {track}: {ratio}"
+                );
+            }
+
+            let muted_id = ids[0];
+            let out = dir.path().join(format!("muted-{tracks}.mp4"));
+            tools.render(
+                &src,
+                &out,
+                &Options {
+                    audio: Some(ids.iter().copied().filter(|id| *id != muted_id).collect()),
+                    ..preset("original")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            assert_eq!(tools.probe(&out, &cancel)?.audio.len(), 1);
+            let measured = tone_levels(&tools, &out, tracks, &cancel)?;
+            assert!(measured[0] < 1., "omitted track is audible");
+            assert!(measured[1..].iter().all(|level| *level > 16.));
+
+            let out = dir.path().join(format!("volume-zero-{tracks}.mp4"));
+            tools.render(
+                &src,
+                &out,
+                &Options {
+                    audio: Some(ids.clone()),
+                    volumes: [(muted_id.to_string(), 0)].into_iter().collect(),
+                    ..preset("original")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            let saved = tools.probe(&out, &cancel)?;
+            assert_eq!(saved.audio.len(), 1);
+            let measured = tone_levels(&tools, &out, tracks, &cancel)?;
+            assert!(measured[0] < 1., "zero-volume track is audible");
+            assert!(measured[1..].iter().all(|level| *level > 16.));
+
+            let out = dir.path().join(format!("all-muted-{tracks}.mp4"));
+            tools.render(
+                &src,
+                &out,
+                &Options {
+                    audio: Some(vec![]),
+                    ..preset("original")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            assert!(tools.probe(&out, &cancel)?.audio.is_empty());
+
+            let out = dir.path().join(format!("target-{tracks}.mp4"));
+            tools.render(
+                &src,
+                &out,
+                &Options {
+                    preset: "custom".into(),
+                    size: Some(2.),
+                    height: Some(144),
+                    fps: Some(10.),
+                    kbps: Some(200),
+                    force: true,
+                    ..preset("custom")
+                },
+                &cancel,
+                |_| {},
+            )?;
+            let saved = tools.probe(&out, &cancel)?;
+            assert!(saved.size <= 2 * MIB);
+            assert_eq!(saved.audio.len(), 1);
+            assert!((saved.duration - info.duration).abs() <= 0.7);
+            assert!(tone_levels(&tools, &out, tracks, &cancel)?
+                .iter()
+                .all(|level| *level > 16.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_upload_mixes_cover_one_three_and_eight_tracks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        for tracks in [1, 3, 8] {
+            let active: Vec<_> = (0..tracks)
+                .filter(|track| *track % 2 == 0)
+                .collect();
+            let src = synthetic_tracks(dir.path(), tracks, &active)?;
+            let info = tools.probe(&src, &cancel)?;
+            let out = dir.path().join(format!("upload-{tracks}.mp4"));
+            if tracks == 1 {
+                assert!(!tools.mix_for_upload(&src, &out, &cancel)?);
+                assert!(!out.try_exists()?);
+                fs::write(&out, b"keep me")?;
+                assert!(!tools.mix_for_upload(&src, &out, &cancel)?);
+                assert_eq!(fs::read(&out)?, b"keep me");
+                let canceled = Arc::new(AtomicBool::new(true));
+                let canceled_out = dir.path().join("canceled-upload.mp4");
+                assert_eq!(
+                    tools
+                        .mix_for_upload(&src, &canceled_out, &canceled)
+                        .unwrap_err()
+                        .to_string(),
+                    "Canceled"
+                );
+                assert!(!canceled_out.try_exists()?);
+                continue;
+            }
+            assert!(tools.mix_for_upload(&src, &out, &cancel)?);
+            let saved = tools.probe(&out, &cancel)?;
+            assert_eq!(saved.video, info.video);
+            assert_eq!((saved.width, saved.height), (info.width, info.height));
+            assert_eq!(saved.audio.len(), 1);
+            assert_eq!(saved.audio[0].codec, "aac");
+            assert_eq!(saved.audio[0].channels, 2);
+            assert!((saved.duration - info.duration).abs() <= 0.7);
+            let measured = tone_levels(&tools, &out, tracks, &cancel)?;
+            let reference = measured[0];
+            assert!(reference > 16.);
+            for (track, level) in measured.iter().enumerate() {
+                if active.contains(&track) {
+                    assert!(*level > 16., "upload track {track} is silent");
+                    assert!((*level / reference - 1.).abs() < 0.15);
+                } else {
+                    assert!(*level < 1., "silent upload track {track} is audible");
+                }
+            }
+            let before = fs::read(&out)?;
+            assert!(tools.mix_for_upload(&src, &out, &cancel).is_err());
+            assert_eq!(fs::read(&out)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_upload_rejects_single_track_and_existing_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        let src = synthetic_tracks(dir.path(), 1, &[0])?;
+        let original = fs::read(&src)?;
+        let out = dir.path().join("single-upload.mp4");
+        assert!(!tools.prepare_replay_upload(&src, &out, &cancel)?);
+        assert!(!out.try_exists()?);
+        assert_eq!(fs::read(&src)?, original);
+
+        fs::write(&out, b"keep me")?;
+        let error = tools
+            .prepare_replay_upload(&src, &out, &cancel)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Destination already exists.");
+        assert_eq!(fs::read(&out)?, b"keep me");
+        assert_eq!(fs::read(&src)?, original);
+
+        let canceled = Arc::new(AtomicBool::new(true));
+        let canceled_out = dir.path().join("canceled-replay.mp4");
+        assert_eq!(
+            tools
+                .prepare_replay_upload(&src, &canceled_out, &canceled)
+                .unwrap_err()
+                .to_string(),
+            "Canceled"
+        );
+        assert!(!canceled_out.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_upload_small_mix_copies_video_and_preserves_silence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        let src = synthetic_tracks(dir.path(), 3, &[0, 2])?;
+        let original = fs::read(&src)?;
+        let info = tools.probe(&src, &cancel)?;
+        assert!(info.size <= 95 * MIB);
+        assert!(info.plan(&preset("discord"))?.keep_video);
+        let forced = info.plan(&Options {
+            preset: "discord".into(),
+            encoder: "auto".into(),
+            force: true,
+            ..Default::default()
+        })?;
+        assert!(!forced.copy && !forced.keep_video);
+        assert_eq!(forced.target, 95.);
+
+        let out = dir.path().join("small-replay.mp4");
+        assert!(tools.prepare_replay_upload(&src, &out, &cancel)?);
+        let saved = tools.probe(&out, &cancel)?;
+        assert_eq!(saved.video, info.video);
+        assert_eq!((saved.width, saved.height), (info.width, info.height));
+        assert_eq!(saved.audio.len(), 1);
+        assert_eq!(saved.audio[0].codec, "aac");
+        assert_eq!(saved.audio[0].channels, 2);
+        assert!(saved.size > 0 && saved.size <= 95 * MIB);
+        assert!((saved.duration - info.duration).abs() <= 0.7);
+        assert_eq!(fs::read(&src)?, original);
+
+        let video_hash = |path: &Path| -> Result<String> {
+            let mut c = tools.ffmpeg();
+            c.arg("-i").arg(path).args([
+                "-map", "0:v:0", "-c", "copy", "-f", "hash", "-hash", "sha256", "-",
+            ]);
+            Ok(String::from_utf8(run(c, 30, &cancel, |_| {})?)?
+                .trim()
+                .to_owned())
+        };
+        assert_eq!(video_hash(&src)?, video_hash(&out)?);
+        let levels = tone_levels(&tools, &out, 3, &cancel)?;
+        assert!(levels[0] > 16. && levels[2] > 16.);
+        assert!(levels[1] < 1., "silent source track became audible");
+        Ok(())
+    }
+
+    #[test]
+    fn replay_upload_oversized_sources_are_rendered_under_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        let src = synthetic_tracks(dir.path(), 2, &[0, 1])?;
+        let silent = dir.path().join("silent-source.mp4");
+        let mut c = tools.ffmpeg();
+        c.args([
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=2", "-an", "-c:v",
+            "libx264", "-preset", "ultrafast", "-n",
+        ])
+        .arg(&silent);
+        run(c, 60, &cancel, |_| {})?;
+
+        for (name, source, expected_audio) in [
+            ("oversized-replay.mp4", src, 1),
+            ("silent-replay.mp4", silent, 0),
+        ] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&source)?
+                .set_len(95 * MIB + 1)?;
+            let source_size = fs::metadata(&source)?.len();
+            assert!(source_size > 95 * MIB);
+            let info = tools.probe(&source, &cancel)?;
+            let plan = info.plan(&Options {
+                preset: "discord".into(),
+                encoder: "auto".into(),
+                force: true,
+                ..Default::default()
+            })?;
+            assert!(!plan.copy && !plan.keep_video);
+            assert!(plan.estimate <= 95 * MIB);
+
+            let out = dir.path().join(name);
+            assert!(tools.prepare_replay_upload(&source, &out, &cancel)?);
+            let saved = tools.probe(&out, &cancel)?;
+            assert!(!saved.video.is_empty());
+            assert_eq!(saved.audio.len(), expected_audio);
+            assert!(saved
+                .audio
+                .iter()
+                .all(|track| track.codec == "aac" && track.channels == 2));
+            assert!(saved.size > 0 && saved.size <= 95 * MIB);
+            assert!((saved.duration - info.duration).abs() <= 0.7);
+            assert_eq!(fs::metadata(&source)?.len(), source_size);
+        }
         Ok(())
     }
 }

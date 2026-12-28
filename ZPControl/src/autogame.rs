@@ -226,6 +226,9 @@ impl GameScanner {
                 }
             }
         }
+        if stem == "robloxplayerbeta" && roblox_player(path) {
+            return Some("Roblox".into());
+        }
         // A custom selection grants recognition, not precedence over a store's title.
         // Frontier's standalone launcher uses a versioned Products subdirectory.
         if stem == "elitedangerous64" && (explicit || path
@@ -319,6 +322,53 @@ fn normalized(raw: &str) -> Option<String> {
         result.push_str(&piece.to_lowercase());
     }
     (result.len() > 2).then_some(result)
+}
+
+// Roblox player builds are direct children of a versioned bootstrapper folder.
+fn roblox_player(path: &str) -> bool {
+    let Some((parent, file)) = path.rsplit_once('\\') else {
+        return false;
+    };
+    if file != "robloxplayerbeta.exe" {
+        return false;
+    }
+    let Some((parent, version)) = parent.rsplit_once('\\') else {
+        return false;
+    };
+    if version.len() != 24
+        || !version.starts_with("version-")
+        || !version[8..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let Some((root, versions)) = parent.rsplit_once('\\') else {
+        return false;
+    };
+    if versions != "versions" {
+        return false;
+    }
+    let Some((drive, tail)) = root.split_once('\\') else {
+        return false;
+    };
+    if drive.len() != 2 || drive.as_bytes()[1] != b':' {
+        return false;
+    }
+    if matches!(tail, r"program files\roblox" | r"program files (x86)\roblox") {
+        return true;
+    }
+    let Some((user, tail)) = tail
+        .strip_prefix(r"users\")
+        .and_then(|tail| tail.split_once('\\'))
+    else {
+        return false;
+    };
+    if user.is_empty() {
+        return false;
+    }
+    let Some(bootstrapper) = tail.strip_prefix(r"appdata\local\") else {
+        return false;
+    };
+    !bootstrapper.contains('\\') && matches!(bootstrapper, "roblox" | "bloxstrap" | "fishstrap")
 }
 
 fn excluded(value: &str) -> bool {
@@ -596,6 +646,60 @@ mod tests {
             r"C:\Downloads\League of Legends.exe",
         ] {
             assert!(recognize(&scanner, path, &[]).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn roblox_player_accepts_only_verified_install_layouts() {
+        let scanner = GameScanner::default();
+        for path in [
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Bloxstrap\Versions\version-0123456789abcdef\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Roblox\Versions\version-ffffffffffffffff\RobloxPlayerBeta.exe",
+            r"C:\Program Files\Roblox\Versions\version-0123456789abcdef\RobloxPlayerBeta.exe",
+            r"D:\Program Files (x86)\Roblox\Versions\version-fedcba9876543210\RobloxPlayerBeta.exe",
+            r"\\?\C:/Users/Example/AppData/Local/Fishstrap/Versions/version-52CE6B53B208434F/RobloxPlayerBeta.exe",
+        ] {
+            assert_eq!(recognize(&scanner, path, &[]).as_deref(), Some("Roblox"), "{path}");
+        }
+    }
+
+    #[test]
+    fn roblox_player_rejects_other_executables_and_malformed_layouts() {
+        let scanner = GameScanner::default();
+        let root = r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f";
+        for exe in [
+            "RobloxStudioBeta.exe",
+            "RobloxPlayerLauncher.exe",
+            "RobloxPlayerInstaller.exe",
+            "RobloxCrashHandler.exe",
+            "Fishstrap.exe",
+            "Bloxstrap.exe",
+        ] {
+            let path = format!(r"{root}\{exe}");
+            assert_eq!(recognize(&scanner, &path, &[]), None, "{path}");
+        }
+        for path in [
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f0\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434g\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f\tools\RobloxPlayerBeta.exe",
+            r"C:\Games\Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Games\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\Other\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Downloads\Bloxstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\MyFishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Fishstrap\Versions2\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Users\Example\AppData\Local\Fishstrap2\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Program Files\Roblox2\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:\Program Files (x86)2\Roblox\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"\\server\share\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"\\?\UNC\server\share\AppData\Local\Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+            r"C:Fishstrap\Versions\version-52ce6b53b208434f\RobloxPlayerBeta.exe",
+        ] {
+            assert_eq!(recognize(&scanner, path, &[]), None, "{path}");
         }
     }
 }

@@ -18,7 +18,7 @@ use std::{
 const MIB: usize = 1024 * 1024;
 const MAX_HEADER: usize = MIB;
 const MAX_CLUSTER: usize = 16 * MIB;
-const MAX_CHUNKS: usize = 100_000;
+const MAX_CHUNKS: usize = 200_000;
 const SEGMENT: u64 = 0x18538067;
 const CLUSTER: u64 = 0x1f43b675;
 
@@ -49,10 +49,11 @@ fn budget_for(cfg: &Config, available: u64) -> Option<usize> {
     if !cfg.replay {
         return None;
     }
-    // Include both AAC tracks, the preceding keyframe, mux overhead and VBR
+    // Include every AAC track, the preceding keyframe, mux overhead and VBR
     // headroom. Do not preallocate the budget. A save can pin one old window.
-    let rate =
-        u64::from(cfg.mbps) * 1_000_000 + (u64::from(cfg.system) + u64::from(cfg.mic)) * 160_000;
+    let audio_tracks =
+        u64::from(cfg.system) + u64::from(cfg.mic) + cfg.extra_audio.len() as u64;
+    let rate = u64::from(cfg.mbps) * 1_000_000 + audio_tracks * 160_000;
     let bytes = (u64::from(cfg.buffer_seconds) + 3) * rate / 8;
     let limit = bytes * 3 / 2 + 8 * MIB as u64;
     (limit <= (512 * MIB as u64).min(available / 6)).then_some(limit as usize)
@@ -182,9 +183,9 @@ impl Window {
             first -= 1;
         }
         let tail = if target_frame > current_frame {
-            // At 120 Hz with two AAC tracks half a second fits in 128
-            // packets. This remains bounded if the child stalls or exits.
-            let (send, receive) = mpsc::sync_channel(128);
+            // At 120 Hz with eight AAC tracks, 650 ms fits in 384 packets.
+            // This remains bounded if the child stalls or exits.
+            let (send, receive) = mpsc::sync_channel(384);
             self.tail = Some((through, send));
             Some((
                 Instant::now() + Duration::from_millis(650),
@@ -412,6 +413,44 @@ mod tests {
         }
     }
 
+    fn extras(count: usize) -> Vec<crate::capture::AudioDevice> {
+        (0..count)
+            .map(|index| crate::capture::AudioDevice {
+                kind: "input".into(),
+                name: index.to_string(),
+            })
+            .collect()
+    }
+
+    fn simple_block(track: u8, key: bool) -> Vec<u8> {
+        vec![
+            0xa3,
+            0x85,
+            track,
+            0,
+            0,
+            if key { 0x80 } else { 0 },
+            0,
+        ]
+    }
+
+    fn cluster_body(video: bool) -> Vec<u8> {
+        let mut body = vec![0xe7, 0x82, 0, 0];
+        for track in 0x82..=0x89 {
+            body.extend(simple_block(track, false));
+        }
+        if video {
+            body.extend(simple_block(0x81, true));
+        }
+        body
+    }
+
+    fn cluster(body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x1f, 0x43, 0xb6, 0x75, 0x80 | body.len() as u8];
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
     #[test]
     fn memory_depends_on_actual_retention_audio_and_available_ram() {
         let mut cfg = Config {
@@ -430,6 +469,50 @@ mod tests {
         assert_eq!(budget_for(&cfg, u64::MAX), None);
         cfg.mbps = 2;
         assert!(budget_for(&cfg, u64::MAX).is_some());
+    }
+
+    #[test]
+    fn budget_counts_extra_audio_without_system_or_mic() {
+        let mut cfg = Config {
+            replay: true,
+            buffer_seconds: 60,
+            system: false,
+            mic: false,
+            ..Config::default()
+        };
+        let mbps = u64::from(cfg.mbps);
+        let seconds = u64::from(cfg.buffer_seconds) + 3;
+        let expected = |tracks: u64| {
+            let bytes = seconds * (mbps * 1_000_000 + tracks * 160_000) / 8;
+            (bytes * 3 / 2 + 8 * MIB as u64) as usize
+        };
+        cfg.extra_audio = extras(2);
+        let two = budget_for(&cfg, u64::MAX).unwrap();
+        cfg.extra_audio = extras(8);
+        let eight = budget_for(&cfg, u64::MAX).unwrap();
+        assert_eq!(two, expected(2));
+        assert_eq!(eight, expected(8));
+        assert!(two < eight);
+    }
+
+    #[test]
+    fn window_retains_chunks_beyond_the_old_limit() -> Result<()> {
+        let mut w = Window::new(300, MIB);
+        for _ in 0..100_000 {
+            w.push(Chunk {
+                bytes: Vec::new(),
+                video_ms: None,
+                key: false,
+            })?;
+        }
+        assert_eq!(w.chunks.len(), 100_000);
+        w.push(Chunk {
+            bytes: Vec::new(),
+            video_ms: None,
+            key: false,
+        })?;
+        assert_eq!(w.chunks.len(), 100_001);
+        Ok(())
     }
 
     #[test]
@@ -500,6 +583,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_eight_audio_tracks_and_retains_audio_before_keyframe() -> Result<()> {
+        let audio = cluster_body(false);
+        let mixed = cluster_body(true);
+        assert_eq!(inspect(&audio)?, (None, false));
+        assert_eq!(inspect(&mixed)?, (Some(0), true));
+        let mut data = vec![0x18, 0x53, 0x80, 0x67, 0xff];
+        data.extend(cluster(&audio));
+        data.extend(cluster(&mixed));
+        let state = Mutex::new(Window::new(5, MIB));
+        read_stream(
+            &mut BufReader::with_capacity(1, Cursor::new(&data)),
+            &state,
+        )?;
+        let mut w = state.lock();
+        assert_eq!(w.chunks.len(), 2);
+        assert_eq!(w.chunks[0].video_ms, None);
+        assert_eq!(w.chunks[1].video_ms, Some(0));
+        assert!(w.chunks[1].key);
+        let snap = w.snapshot(1, 120, false)?;
+        assert_eq!(snap.chunks.len(), 2);
+        assert!(snap.chunks[0].video_ms.is_none());
+        assert_eq!(snap.chunks[1].video_ms, Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn forwards_only_frames_through_the_press_even_if_export_is_slow() -> Result<()> {
         let mut w = Window::new(1, MIB);
         for t in (0..1900).step_by(10) {
@@ -515,6 +624,49 @@ mod tests {
         snap.write_to(&mut result)?;
         assert_eq!(result.len(), 206 * 8);
         assert!(result.ends_with(&2050u64.to_le_bytes()));
+        Ok(())
+    }
+
+    #[test]
+    fn tail_forwards_mixed_packets_beyond_the_old_queue_capacity() -> Result<()> {
+        let mut w = Window::new(1, MIB);
+        w.push(frame(0))?;
+        let snap = w.freeze(1, 120, false, Some(500))?;
+        let mut expected = vec![0];
+        let mut sequence = 1_u64;
+        for t in 1..=32_u64 {
+            for _ in 0..8 {
+                expected.push(sequence);
+                w.push(Chunk {
+                    bytes: sequence.to_le_bytes().to_vec(),
+                    video_ms: None,
+                    key: false,
+                })?;
+                sequence += 1;
+            }
+            expected.push(sequence);
+            w.push(Chunk {
+                bytes: sequence.to_le_bytes().to_vec(),
+                video_ms: Some(t),
+                key: false,
+            })?;
+            sequence += 1;
+        }
+        expected.push(sequence);
+        w.push(Chunk {
+            bytes: sequence.to_le_bytes().to_vec(),
+            video_ms: Some(500),
+            key: false,
+        })?;
+        assert!(w.tail.is_none());
+        let mut result = Vec::new();
+        snap.write_to(&mut result)?;
+        assert_eq!(result.len(), expected.len() * 8);
+        let actual = result
+            .chunks_exact(8)
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
         Ok(())
     }
 

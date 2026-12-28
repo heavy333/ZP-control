@@ -1,52 +1,17 @@
 use super::*;
 use std::{
     fs::File,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 struct RecordingGrant {
     item: usize,
     digest: [u8; 32],
     output: Option<PathBuf>,
+    output_bytes: Option<u64>,
 }
 
 impl Core {
-    fn check_shared_recording_path(&self, file: &Path) -> Result<()> {
-        let name = file
-            .file_name()
-            .and_then(|value| value.to_str())
-            .context("Missing recording name.")?;
-        ensure!(
-            file.is_absolute()
-                && file.as_os_str() == self.clips.join(name).as_os_str()
-                && file
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4")),
-            "Recording must be a direct MP4 child of the Recordings folder."
-        );
-        for path in file.ancestors() {
-            let metadata = path.symlink_metadata()?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(
-                    metadata.file_attributes() & 0x400 == 0,
-                    "Recording path contains a reparse point."
-                );
-            }
-            ensure!(
-                if path == file {
-                    metadata.is_file()
-                } else {
-                    metadata.is_dir()
-                },
-                "Unsafe recording path."
-            );
-        }
-        Ok(())
-    }
-
     fn shared_recording_grant(
         &self,
         state: &State,
@@ -59,11 +24,10 @@ impl Core {
             state.settings["removeAfterUpload"] == true
                 && !j.deleted
                 && !j.local_removed
-                && j.clip_kind == "recording"
+                && managed_capture(j)
                 && !j.automatic
                 && j.remove_after_upload
                 && !j.options.export_only
-                && j.export_scope.is_none()
                 && j.highlight.is_none()
                 && !j.is_edit()
                 && j.edit_lease.is_none(),
@@ -78,11 +42,10 @@ impl Core {
             current.shared
                 && !current.deleted
                 && !current.local_removed
-                && current.clip_kind == "recording"
+                && current.clip_kind == j.clip_kind
                 && !current.automatic
                 && current.remove_after_upload
                 && !current.options.export_only
-                && current.export_scope.is_none()
                 && current.highlight.is_none()
                 && !current.is_edit()
                 && current.edit_lease.is_none()
@@ -98,13 +61,17 @@ impl Core {
                 && !current.saved_id.is_empty()
                 && current.name == j.name
                 && current.options == j.options
-                && current.export_scope == j.export_scope
                 && current.remote.as_ref() == Some(remote)
                 && !remote.id.is_empty()
                 && !remote.pending
                 && remote.kind == "video/mp4"
                 && remote.size > 0,
             "Recording upload or cleanup grant changed. Local copy kept."
+        );
+        let expected_size = current.output_bytes.unwrap_or(j.size);
+        ensure!(
+            expected_size > 0 && remote.size == expected_size,
+            "Recording upload size does not match its proof. Local copy kept."
         );
         let digest = current
             .recording_digest
@@ -138,7 +105,7 @@ impl Core {
             "Recording Library entry is ambiguous. Local copy kept."
         );
         ensure!(
-            item.recording
+            item.capture_kind() == Some(j.clip_kind.as_str())
                 && item.kind == "video/mp4"
                 && item.size == j.size
                 && item.created == j.mtime
@@ -163,9 +130,10 @@ impl Core {
                     == 1,
             "Recording does not have the single confirmed share. Local copy kept."
         );
-        self.check_shared_recording_path(&item.file)?;
+        self.check_clip_path(&item.file, &j.clip_kind)?;
 
         let output = current.output.clone();
+        let output_bytes = current.output_bytes;
         ensure!(
             !state.jobs.iter().any(|other| {
                 other.id != j.id
@@ -180,24 +148,12 @@ impl Core {
             }),
             "Finish or cancel other transfers for this recording first."
         );
-        let preview = self.preview.lock();
-        ensure!(preview.is_none(), "Close the preview before removing the recording.");
-        let samples = self.samples.lock();
-        let prepared = self.prepared.lock();
-        ensure!(
-            !samples.values().chain(prepared.values()).any(|sample| {
-                sample.item == j.library_id
-                    || sample.file.0.as_path() == j.file.as_path()
-                    || output
-                        .as_deref()
-                        .is_some_and(|path| sample.file.0.as_path() == path)
-            }),
-            "Close previews of this recording before removing it."
-        );
+        ensure!(self.playback.lock().is_none(), "Close the player before removing the recording.");
         Ok(RecordingGrant {
             item: index,
             digest,
             output,
+            output_bytes,
         })
     }
 
@@ -219,7 +175,7 @@ impl Core {
         api: &Api,
         remote: &Remote,
     ) -> Result<()> {
-        if j.clip_kind != "recording"
+        if !managed_capture(j)
             || j.automatic
             || !j.remove_after_upload
             || j.options.export_only
@@ -253,7 +209,9 @@ impl Core {
             let current =
                 self.shared_recording_snapshot(j, remote, api, Some(account.id.as_str()))?;
             ensure!(
-                current.digest == first.digest && current.output == first.output,
+                current.digest == first.digest
+                    && current.output == first.output
+                    && current.output_bytes == first.output_bytes,
                 "Recording changed while confirming the account. Local copy kept."
             );
             ensure!(
@@ -286,7 +244,9 @@ impl Core {
             let current =
                 self.shared_recording_grant(&state, j, remote, api, Some(account_id.as_str()))?;
             ensure!(
-                current.digest == grant.digest && current.output == grant.output,
+                current.digest == grant.digest
+                    && current.output == grant.output
+                    && current.output_bytes == grant.output_bytes,
                 "Recording changed during verification. Local copy kept."
             );
             let job = state

@@ -57,8 +57,10 @@ let id = 0,
   server,
   browser,
   events = [],
+  notices = [],
   errors = [],
   calls = [],
+  omitPreviewSize = false,
   sourcePresentAtDelete = false,
   requestCount = 0,
   uploads = [],
@@ -82,6 +84,7 @@ readline.createInterface({ input: rust.stdout }).on("line", (line) => {
   const r = JSON.parse(line);
   if (r.event) {
     if (r.event === "clipboard") clipboard = r.value;
+    if (r.event === "notify") notices.push(r.value.title);
     events.push(r.event);
     if (client)
       client
@@ -145,7 +148,8 @@ async function fixture() {
         },
       ]);
     if (r === "/api/user/files/short-id/preview-status") return reply({}, 404);
-    if (r === "/api/user/files/short-id") return reply(remote);
+    if (r === "/api/user/files/short-id")
+      return reply(omitPreviewSize ? { ...remote, size: undefined } : remote);
     if (r === "/api/user/files/file-id/preview-status")
       return reply({ state: previewChecks++ ? "ready" : "processing" });
     if (r === "/api/user/files/file-id/raw" || /^\/api\/user\/files\/game-\d+\/raw$/.test(r)) {
@@ -159,6 +163,16 @@ async function fixture() {
       });
       res.end(buf.subarray(a, b + 1));
       return;
+    }
+    if (/^\/api\/user\/files\/scroll-\d+$/.test(r)) {
+      const key = r.slice(r.lastIndexOf("/") + 1);
+      const index = gameFiles.findIndex((file) => file.id === key);
+      if (index < 0) return reply({ error: "missing synthetic file" }, 404);
+      if (req.method === "DELETE") {
+        const [old] = gameFiles.splice(index, 1);
+        return reply(old);
+      }
+      return reply(gameFiles[index]);
     }
     if (r === "/api/user/files/file-id") {
       if (req.method === "PATCH") {
@@ -236,6 +250,27 @@ async function fixture() {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return "http://127.0.0.1:" + server.address().port;
 }
+function measureTones(output) {
+  const pcm = execFileSync("ffmpeg", [
+    "-v", "error", "-i", output, "-ss", "0.2", "-t", "0.5", "-vn",
+    "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+  ], { windowsHide: true });
+  const tone = (hz) => {
+    let sine = 0, cosine = 0;
+    for (let i = 0; i < pcm.length / 2; i++) {
+      const phase = 2 * Math.PI * hz * i / 8000;
+      const sample = pcm.readInt16LE(i * 2);
+      sine += sample * Math.sin(phase);
+      cosine += sample * Math.cos(phase);
+    }
+    return Math.hypot(sine, cosine) / (pcm.length / 2);
+  };
+  return tone;
+}
+function checkVoiceOnly(output) {
+  const tone = measureTones(output);
+  assert(tone(360) < 30 && tone(760) > 150, "The muted Game track must be silent in " + output);
+}
 async function start() {
   const host = await fixture();
   browser = await chromium.launch({
@@ -273,6 +308,10 @@ async function start() {
     const f = p === "/mark.svg" ? path.resolve(ui, "../resources/mark.svg") : path.join(ui, p === "/" ? "index.html" : p);
     return r.fulfill({ contentType: mime[path.extname(f)], body: fs.readFileSync(f) });
   });
+  let fixtureAudioDevices = {
+    inputs: ["Test mic", "Aux Mix", "USB Mic"],
+    outputs: ["Test speakers", "Chat Output"],
+  };
   let captureRequests = null, replayErrorShown = null, deletePlan;
   const deleteRequests = [];
   await client.exposeFunction("relay", async (msg) => {
@@ -284,7 +323,9 @@ async function start() {
       { id: "hwnd:1", name: "Synthetic Game", width: 1280, height: 720, kind: "Window" },
       { id: "hmonitor:2", name: "Display 2", width: 1920, height: 1080, kind: "Display" },
     ] };
-    if (a.op === "audioDevices") return { id: a.id, data: { inputs: ["Test mic"], outputs: ["Test speakers"] } };
+    if (a.op === "audioDevices") return { id: a.id, data: {
+      inputs: [...fixtureAudioDevices.inputs], outputs: [...fixtureAudioDevices.outputs],
+    } };
     if (captureRequests && ["bookmark", "replay"].includes(a.op)) {
       captureRequests.push(a.op);
       return { id: a.id, data: { added: true } };
@@ -297,6 +338,31 @@ async function start() {
     return { ...r, id: a.id };
   });
   await client.addInitScript(() => {
+    // Inspect the actual samples reaching Web Audio's destination. This runs
+    // inside headless Chromium and never opens a microphone or records the PC.
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (destination, ...args) {
+      if (destination === this.context.destination) {
+        if (window.mixAnalyser?.context !== this.context) {
+          const tap = window.mixAnalyser = this.context.createAnalyser();
+          tap.smoothingTimeConstant = 0;
+          tap.fftSize = 2048;
+          connect.call(tap, destination);
+        }
+        destination = window.mixAnalyser;
+      }
+      return connect.call(this, destination, ...args);
+    };
+    window.levelsAt = (tones) => {
+      const tap = window.mixAnalyser;
+      if (!tap) return [];
+      const levels = new Float32Array(tap.frequencyBinCount);
+      tap.getFloatFrequencyData(levels);
+      return tones.map((hz) => {
+        const bin = Math.round(hz * tap.fftSize / tap.context.sampleRate);
+        return Math.max(-140, levels[bin - 1], levels[bin], levels[bin + 1]);
+      });
+    };
     // Hold the initial model reply just as the installed app does during a check.
     let first = true;
     window.chrome.webview = {
@@ -381,6 +447,36 @@ async function start() {
       true,
       "Page must not overflow horizontally",
     );
+  const checkLightDismissal = async () => {
+    const dialog = $("#modal[open]");
+    await dialog.waitFor({ state: "visible" });
+    const click = async ({ x, y }) => {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 1, y + 1);
+      await page.mouse.up();
+    };
+    const inside = await dialog.evaluate((el) => {
+      const surface = el.querySelector(".player, .mediaView") || el;
+      const bounds = surface.getBoundingClientRect();
+      return {
+        x: bounds.left + bounds.width / 2,
+        y: bounds.top + Math.min(24, bounds.height / 2),
+      };
+    });
+    await click(inside);
+    assert.equal(await page.evaluate(() => document.querySelector("#modal").open), true,
+      "Clicking inside viewer or editor must not close its dialog");
+    const backdrop = await dialog.evaluate((el) => {
+      const bounds = el.getBoundingClientRect();
+      return {
+        x: Math.max(1, bounds.left - 12),
+        y: Math.max(1, bounds.top - 12),
+      };
+    });
+    await click(backdrop);
+    await page.waitForFunction(() => !document.querySelector("#modal").open);
+  };
   const expectWithinViewport = async (selector, height) => {
     const box = await $(selector).boundingBox();
     const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
@@ -410,9 +506,8 @@ async function start() {
       );
     }
     assert.equal(await $("#add").count(), 0, "Empty library must not render #add");
-    await $('header [data-act="record"]').waitFor({ state: "visible" });
-    assert.equal(await $('header [data-act="record"]:visible').count(), 1);
-    await expectWithinViewport('header [data-act="record"]');
+    assert.equal(await $('header [data-act="record"]').count(), 0);
+    await expectWithinViewport('#foot [data-act="quickStartReplay"]');
     assert.equal(await $('.libraryStart [data-act="import"].primary').count(), 1);
     await $('#page .toolbar [data-act="layout"][data-id="grid"]').waitFor({ state: "visible" });
     await $('#page .toolbar [data-act="layout"][data-id="list"]').waitFor({ state: "visible" });
@@ -453,12 +548,108 @@ async function start() {
       assert.equal(await range.evaluate((el) => el === document.activeElement), true);
     }
   };
+  const checkEditorLayout = async () => {
+    const split = $("#editorSplit");
+    const gripValue = async () => Number(await split.getAttribute("aria-valuenow"));
+    const video = await $("#viewer").elementHandle();
+    const settings = () => page.evaluate(() => ["trimIn", "trimOut", "volume1", "volume2", "audio1", "audio2"]
+      .map((id) => document.getElementById(id))
+      .map((el) => el.type === "checkbox" ? el.checked : el.value));
+    const previous = await settings();
+    await page.setViewportSize({ width: 1920, height: 1009 });
+    await page.waitForFunction(() => Number(document.querySelector("#editorSplit").getAttribute("aria-valuemax")) >= 75);
+    const picture = await $("#viewer").boundingBox(), mixer = await $(".editTools").boundingBox();
+    assert(picture.width >= 1050 && picture.height >= 600, "Use the available desktop space for the video");
+    assert(mixer.x > picture.x + picture.width, "Keep the mixer beside the video");
+    assert.equal(await split.getAttribute("role"), "separator");
+    const original = await gripValue();
+    const grip = await split.boundingBox();
+    const left = grip.x + grip.width / 2, top = grip.y + grip.height / 2;
+    await page.mouse.move(left, top);
+    await page.mouse.down();
+    await page.mouse.move(left - 128, top, { steps: 4 });
+    await page.mouse.up();
+    assert((await $("#viewer").boundingBox()).width < picture.width - 115, "Drag to free room for the waves");
+    assert(await gripValue() < original);
+    await split.dblclick();
+    assert.equal(await gripValue(), original, "Double click resets the divider");
+    await split.press("ArrowRight");
+    assert.equal(await gripValue(), original + 1);
+    await split.press("Home");
+    assert.equal(await gripValue(), Number(await split.getAttribute("aria-valuemin")));
+    await split.press("End");
+    assert.equal(await gripValue(), Number(await split.getAttribute("aria-valuemax")));
+    await split.press("Enter");
+    assert.equal(await gripValue(), original);
+    await page.setViewportSize({ width: 880, height: 700 });
+    await split.waitFor({ state: "hidden" });
+    assert((await $(".editTools").boundingBox()).y >= (await $("#viewer").boundingBox()).y + (await $("#viewer").boundingBox()).height,
+      "Stack the mixer in narrow windows");
+    await large();
+    await split.waitFor({ state: "visible" });
+    assert.equal(await video.evaluate((el) => el === document.getElementById("viewer")), true);
+    assert.deepEqual(await settings(), previous, "Moving the divider must preserve every edit");
+  };
   const setGain = async (index, percent) => {
     const control = $("#volume" + index);
     await control.fill(String(percent));
     assert.equal(await control.inputValue(), String(percent));
     assert.equal(await control.getAttribute("aria-valuetext"), percent + "%");
     assert.equal(await $("#level" + index).textContent(), percent + "%");
+  };
+  const checkLiveMix = async () => {
+    assert.equal(await $('#modal [data-act="preview"], #compare').count(), 0);
+    assert.doesNotMatch(await $("#modal").innerText(), /Drag the line|original may play/i);
+    const video = await $("#viewer").elementHandle();
+    const levels = async (test) => {
+      await page.waitForTimeout(100);
+      await page.waitForFunction(([audible, quiet]) => {
+        const [game, voice] = window.levelsAt([360, 760]);
+        return (audible ? game > -47 : game < -70) && (quiet ? voice < -70 : voice > -47);
+      }, test, { timeout: 5000 });
+      return page.evaluate(() => window.levelsAt([360, 760]));
+    };
+    await button("playTrim").click();
+    await page.waitForFunction(() => {
+      const v = document.querySelector("#viewer");
+      return !v.paused && v.currentTime >= 1.15 && v.currentTime < 10;
+    });
+    const first = await levels([false, false]);
+    const playhead = await video.evaluate((v) => v.currentTime);
+    await $(".trackMute").first().click();
+    const both = await levels([true, false]);
+    console.log("Steady levels", first, both);
+    assert(Math.abs(first[1] - both[1]) < 1, "Enabling Game must not attenuate Voice");
+    await setGain(2, 30);
+    await page.waitForFunction((initial) => {
+      const [game, voice] = window.levelsAt([360, 760]);
+      return Math.abs(game - initial[0]) < 1 && Math.abs(voice - initial[1] + 6.02) < 1;
+    }, both, { timeout: 3000 });
+    await $("#undoEdit").click();
+    await page.waitForFunction((db) => Math.abs(window.levelsAt([760])[0] - db) < 1, both[1]);
+    await $("#audio1").uncheck();
+    await levels([false, false]);
+    await $(".trackMute").nth(1).click();
+    await levels([false, true]);
+    await $(".trackMute").nth(1).click();
+    await levels([false, false]);
+    assert(await video.evaluate((v, start) =>
+      v === document.querySelector("#viewer") && !v.paused && v.currentTime > start &&
+      v.currentSrc.includes("/media/local/"), playhead), "The original player must keep running");
+    await video.evaluate((v) => { v.currentTime = 7.8; });
+    await page.waitForFunction(() => document.querySelector("#viewer").currentTime >= 8.15);
+    await levels([false, false]);
+    await video.evaluate((v) => { v.muted = true; });
+    await levels([false, true]);
+    await video.evaluate((v) => { v.muted = false; });
+    await levels([false, false]);
+    await page.waitForFunction(() => document.querySelector("#viewer").paused &&
+      Math.abs(document.querySelector("#viewer").currentTime - 10) < 0.06);
+    await levels([false, true]);
+    assert.equal(await $("#volume2").inputValue(), "60");
+    assert.equal(await $("#audio1").isChecked(), false);
+    assert.equal(await $("#playbackStatus").innerText(), "");
+    console.log("Live mix passed, game and voice (dB)", first, both);
   };
   const checkTimeline = async () => {
     const track = $(".track[role=slider]");
@@ -590,33 +781,24 @@ async function start() {
       document.querySelector(".editMain").scrollTop = 0;
     });
     const playerTop = (await $("#player").boundingBox()).y;
-    await button("preview").click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector("#viewer")?.currentSrc.includes("/media/preview/") &&
-        document.querySelector("#viewer")?.currentTime > 0.25,
-      {},
-      { timeout: 65000 },
-    );
+    await button("playTrim").click();
+    await page.waitForFunction(() => {
+      const v = document.querySelector("#viewer");
+      return v.currentSrc.includes("/media/local/") && !v.paused && v.currentTime > 1.5;
+    });
     await page.evaluate(() => {
       const v = document.querySelector("#viewer");
       v.pause();
       v.currentTime = 2.1;
     });
-    await page.waitForFunction(
-      () =>
-        document.querySelector("#viewer").readyState >= 2 &&
-        !document.querySelector("#viewer").seeking,
-    );
+    await page.waitForFunction(() => !document.querySelector("#viewer").seeking);
     await page.mouse.move(20, 25);
     await page.waitForTimeout(550);
-    await $("#compare").waitFor({ state: "visible" });
-    assert.match(await $("#compare").innerText(), /Before/);
-    assert.match(await $("#compare").innerText(), /After/);
+    assert.equal(await $('#compare, [data-act="preview"]').count(), 0);
     assert(Math.abs((await $("#player").boundingBox()).y - playerTop) <= 2,
-      "Showing Before/After must not vertically displace the player");
+      "Listening to the mix must not displace the player");
     const beforeBox = await $("#player").boundingBox();
-    await snap("clip-after");
+    await snap("clip-live");
     const afterBox = await $("#player").boundingBox();
     assert(Math.abs(afterBox.y - beforeBox.y) <= 2, "Screenshot must not move the player vertically");
     assert(
@@ -699,6 +881,7 @@ async function start() {
   await $("#trimOut").fill("10");
   await $("#trimOut").blur();
   await $("#audio1").uncheck();
+  await checkEditorLayout();
   await page.setViewportSize({ width: 920, height: 620 });
   await checkEditorControls();
   await expectWithinViewport(".modalFoot", 620);
@@ -712,40 +895,10 @@ async function start() {
     document.querySelector(".editMain").scrollTop = 0;
   });
   const playerTop = (await $("#player").boundingBox()).y;
-  await button("preview").click();
-  await page.waitForFunction(
-    () => document.querySelector("#previewStatus")?.textContent.includes("Preview ready"),
-    {},
-    { timeout: 65000 },
-  );
-  await page.waitForFunction(
-    () =>
-      document.querySelector("#viewer")?.currentSrc.includes("/media/preview/") &&
-      document.querySelector("#viewer")?.currentTime > 0.18,
-  );
-  await page.evaluate(() => document.querySelector("#viewer").pause());
-  await $("#compare").waitFor({ state: "visible" });
-  assert.match(await $("#compare").innerText(), /Before/);
-  assert.match(await $("#compare").innerText(), /After/);
+  await checkLiveMix();
   assert(Math.abs((await $("#player").boundingBox()).y - playerTop) <= 2,
-    "Showing Before/After must not vertically displace the player");
-  await snap("compare");
-  const preview = await page.evaluate(() => edit.sample.key);
-  const sampleBytes = fs.readFileSync(
-    path.join(run, "data", "media-cache", "preview-" + preview + ".mp4"),
-  );
-  await $('[data-act="compare"][data-id="before"]').click();
-  await page.waitForFunction(
-    () =>
-      document.querySelector("#viewer")?.readyState >= 2 &&
-      document.querySelector("#viewer")?.currentSrc.includes("/media/local/"),
-  );
-  await $('[data-act="compare"][data-id="after"]').click();
-  await page.waitForFunction(
-    () =>
-      document.querySelector("#viewer")?.readyState >= 2 &&
-      document.querySelector("#viewer")?.currentSrc.includes("/media/preview/"),
-  );
+    "Live audio controls must not displace the player");
+  await snap("live-mix");
   await button("export").click();
   await button("showJob").waitFor({ timeout: 30000 });
   await snap("transfers");
@@ -759,26 +912,35 @@ async function start() {
     const checks = [];
     try {
       for (const percent of [1, 25, 82]) {
-        window.receiveZipline("jobs", [{ id: "progress", name: "Test", created: Date.now(),
-          stage: "Uploading", size: 1234, percent }, ...original]);
+        const created = Date.now();
+        const job = { name: "Test", created, size: 217579520, outputBytes: 95105843 };
+        window.receiveZipline("jobs", [
+          { ...job, id: "progress", stage: "Uploading", percent, removeAfterUpload: true },
+          { ...job, id: "history", stage: "Done", automatic: true, localRemoved: true },
+          ...original,
+        ]);
         await frame();
         checks.push(button.isConnected && button.matches(":hover") && button === document.activeElement &&
           getComputedStyle(button).backgroundColor === color &&
-          document.querySelector(".transfer .progress span")?.style.width === percent + "%");
+          document.querySelector(".transfer .progress span")?.style.width === percent + "%" &&
+          document.querySelector(".transfer .transferMeta").textContent === when(created) &&
+          document.querySelectorAll(".transfer .transferMeta")[1].textContent ===
+            "Automatic · " + when(created) + " · Local copy removed");
       }
     } finally {
       window.receiveZipline("jobs", original);
     }
     return checks;
   });
-  assert.deepEqual(stable, [true, true, true], "Progress must leave the sidebar mounted");
+  assert.deepEqual(stable, [true, true, true], "Progress must preserve sidebar hover and omit transfer sizes");
   const exp = fs.readdirSync(path.join(run, "videos", "Exports"))[0];
   assert(exp.endsWith(".mp4"));
   const out = path.join(run, "videos", "Exports", exp),
     meta = JSON.parse(
       execFileSync("ffprobe", ["-v", "error", "-show_format", "-show_streams", "-of", "json", out]),
     );
-  assert(sampleBytes.equals(fs.readFileSync(out)), "Export must reuse the preview exactly");
+  const exportedBytes = fs.readFileSync(out);
+  checkVoiceOnly(out);
   assert(meta.format.size <= 1048576);
   assert(Math.abs(+meta.format.duration - 9) < 0.1);
   assert.equal(meta.streams.length, 2);
@@ -799,6 +961,51 @@ async function start() {
   assert.equal(await poster.locator(".overType").count(), 1);
   assert.equal(await poster.locator("xpath=..").locator(".name").count(), 1);
   assert.equal(await poster.locator("xpath=..").locator(".duration").count(), 1);
+  const checkProcessing = async (target, view) => {
+    const original = await page.evaluate(() => S.jobs);
+    const overlay = target.locator(".clipProcessing");
+    const update = (stage, extra = {}) => page.evaluate(([jobs, id, stage, extra]) =>
+      window.receiveZipline("jobs", [{ id: "local-share", name: "Test", created: Date.now(),
+        libraryId: id, stage, percent: 5, size: 1024, ...extra }, ...jobs]),
+    [original, posterId, stage, extra]);
+    const node = await target.elementHandle();
+    try {
+      await update("Rendering", { exportOnly: true });
+      assert(await overlay.isHidden());
+      for (const stage of ["Queued", "Compressing", "Uploading", "Processing", "Verifying"]) {
+        await update(stage);
+        assert.equal(await overlay.innerText(), "Processing");
+        assert(await overlay.isVisible());
+        assert.equal(await target.getAttribute("aria-busy"), "true");
+        assert.equal(await $(".clipProcessing:visible").count(), 1);
+        assert(await overlay.evaluate((el) => {
+          const label = el.getBoundingClientRect(), image = el.closest(".poster").getBoundingClientRect();
+          return label.width >= image.width - 3 && label.height >= image.height - 3 &&
+            el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight;
+        }), "Processing must fit over the poster in " + view);
+      }
+      await snap("processing-" + view);
+      await update("Processing", { accepted: true, video: true, percent: 100 });
+      await target.click();
+      assert.equal(await $("#modal[open]").count(), 0, "Busy clip stays locked");
+      assert.match(await $("#toasts").innerText(), /Video is still being processed/);
+      for (const stage of ["Done", "Canceled", "Failed", "Interrupted"]) {
+        await update(stage);
+        assert(await overlay.isHidden());
+        assert.equal(await target.getAttribute("aria-busy"), null);
+      }
+      assert(await node.evaluate((el) => el.isConnected), "Reusing the poster keeps hover playback intact");
+    } finally {
+      await page.evaluate((jobs) => window.receiveZipline("jobs", jobs), original);
+      await node.dispose();
+    }
+  };
+  await checkProcessing(poster, "grid");
+  await poster.focus();
+  await page.keyboard.press("Enter");
+  await $('#modal[open] #player').waitFor({ state: "visible" });
+  await $('#modal[open] .track[role=slider]').waitFor({ state: "visible" });
+  await checkLightDismissal();
   await poster.focus();
   await page.keyboard.press("Enter");
   await $('#modal[open] #player').waitFor({ state: "visible" });
@@ -859,7 +1066,9 @@ async function start() {
   await $('#page [data-act="layout"][data-id="list"]').click();
   await $(".mediaGrid.list .card").first().waitFor();
   assert.equal(await $('.mediaGrid.list .card [data-act="edit"]').count(), 0);
-  await $('.mediaGrid.list .card[data-file="' + posterId + '"] .poster').click();
+  const listPoster = $('.mediaGrid.list .card[data-file="' + posterId + '"] .poster');
+  await checkProcessing(listPoster, "list");
+  await listPoster.click();
   await $('#modal[open] #trimIn').waitFor({ state: "visible" });
   await page.keyboard.press("Escape");
   await $("#modal").waitFor({ state: "hidden" });
@@ -932,6 +1141,118 @@ async function start() {
   assert.match(await $("#autoPrivacy").innerText(), /whole display/);
   await $("#autoReplayMode").selectOption("game");
   assert.match(await $("#autoPrivacy").innerText(), /only the game window/);
+
+  const audioSection = $('#page .toolsSection').filter({ hasText: "Audio devices" });
+  await audioSection.waitFor({ state: "visible" });
+  assert.equal(await audioSection.count(), 1);
+  const addAudioDevice = audioSection.locator("#addAudioDevice");
+  const extraAudio = audioSection.locator("#extraAudio");
+  await addAudioDevice.waitFor({ state: "visible" });
+  await extraAudio.waitFor({ state: "attached" });
+  const extraRows = extraAudio.locator(".extraAudioRow");
+  const devicesSettled = () => page.waitForFunction(() =>
+    !/loading/i.test(document.querySelector("#deviceStatus")?.textContent || ""));
+  const extraState = (rows) => rows.evaluateAll((items) => items.map((row) => ({
+    kind: row.querySelector("select.extraAudioKind")?.value,
+    name: row.querySelector("select.extraAudioName")?.value,
+  })));
+  const waitForExtra = (expected) => page.waitForFunction((want) => {
+    const rows = [...document.querySelectorAll("#extraAudio .extraAudioRow")];
+    return rows.length === want.length && rows.every((row, i) =>
+      row.querySelector("select.extraAudioKind")?.value === want[i].kind &&
+      row.querySelector("select.extraAudioName")?.value === want[i].name);
+  }, expected);
+  await devicesSettled();
+  await addAudioDevice.click();
+  const firstExtra = extraRows.nth(0);
+  await firstExtra.waitFor({ state: "visible" });
+  assert.equal(await extraRows.count(), 1);
+  for (const selector of [
+    "select.extraAudioKind", "select.extraAudioName", "button.removeAudioDevice",
+  ]) {
+    const control = firstExtra.locator(selector);
+    assert.equal(await control.count(), 1, selector + " belongs in an extra audio row");
+    await control.waitFor({ state: "visible" });
+  }
+  assert.equal(await firstExtra.locator("select.extraAudioName").inputValue(), "",
+    "Adding a row must not select an actual device");
+  await firstExtra.locator("select.extraAudioKind").selectOption("input");
+  await firstExtra.locator("select.extraAudioName").selectOption("Aux Mix");
+  await addAudioDevice.click();
+  const secondExtra = extraRows.nth(1);
+  await secondExtra.waitFor({ state: "visible" });
+  assert.equal(await extraRows.count(), 2);
+  assert.equal(await secondExtra.locator("select.extraAudioName").inputValue(), "");
+  await secondExtra.locator("select.extraAudioKind").selectOption("output");
+  assert.equal(await secondExtra.locator("select.extraAudioName").inputValue(), "",
+    "Changing kind must not auto-select an actual device");
+  await secondExtra.locator("select.extraAudioName").selectOption("Chat Output");
+  const expectedExtraAudio = [
+    { kind: "input", name: "Aux Mix" },
+    { kind: "output", name: "Chat Output" },
+  ];
+  await $("#saveAutoReplay").click();
+  await waitForExtra(expectedExtraAudio);
+  await page.waitForFunction((expected) =>
+    JSON.stringify(S.settings.capture?.extraAudio) === JSON.stringify(expected) &&
+    !document.querySelector("#saveAutoReplay")?.disabled, expectedExtraAudio);
+  assert.deepEqual(await page.evaluate(() => S.settings.capture.extraAudio), expectedExtraAudio);
+  assert.deepEqual((await result("model")).settings.capture.extraAudio, expectedExtraAudio);
+  for (const [mode, pattern] of [
+    ["desktop", /whole display/], ["game", /only the game window/],
+  ]) {
+    await $("#autoReplayMode").selectOption(mode);
+    const note = await $("#autoPrivacy").innerText();
+    assert.match(note, pattern);
+    assert.match(note, /additional audio devices also record.*other apps/i);
+  }
+  await nav("library");
+  await nav("capture");
+  await devicesSettled();
+  await waitForExtra(expectedExtraAudio);
+  const restoredRows = $('#page #extraAudio .extraAudioRow');
+  assert.deepEqual(await extraState(restoredRows), expectedExtraAudio);
+
+  const connectedInputs = [...fixtureAudioDevices.inputs];
+  fixtureAudioDevices.inputs = connectedInputs.filter((name) => name !== "Aux Mix");
+  try {
+    await $('#page [data-act="refreshDevices"]').click();
+    await page.waitForFunction(() => {
+      const name = document.querySelector("#extraAudio .extraAudioRow select.extraAudioName");
+      return name?.value === "Aux Mix" &&
+        name.selectedOptions[0]?.textContent.includes("(disconnected)") &&
+        !/loading/i.test(document.querySelector("#deviceStatus")?.textContent || "");
+    });
+    const disconnectedName = restoredRows.nth(0).locator("select.extraAudioName");
+    assert.equal(await disconnectedName.inputValue(), "Aux Mix");
+    assert.match(await disconnectedName.evaluate((el) => el.selectedOptions[0]?.textContent || ""),
+      /\(disconnected\)/);
+  } finally {
+    fixtureAudioDevices.inputs = connectedInputs;
+  }
+  assert(fixtureAudioDevices.inputs.length > 0);
+  await $('#page [data-act="refreshDevices"]').click();
+  await page.waitForFunction(() => {
+    const name = document.querySelector("#extraAudio .extraAudioRow select.extraAudioName");
+    return name?.value === "Aux Mix" &&
+      !name.selectedOptions[0]?.textContent.includes("(disconnected)") &&
+      !/loading/i.test(document.querySelector("#deviceStatus")?.textContent || "");
+  });
+  const restoredName = restoredRows.nth(0).locator("select.extraAudioName");
+  assert(await restoredName.isVisible());
+  assert.equal(await restoredName.locator('option[value="Aux Mix"]').count(), 1);
+  await restoredRows.nth(0).locator("button.removeAudioDevice").click();
+  await waitForExtra([expectedExtraAudio[1]]);
+  assert.deepEqual(await extraState(restoredRows), [expectedExtraAudio[1]]);
+  await restoredRows.nth(0).locator("button.removeAudioDevice").click();
+  await waitForExtra([]);
+  await $("#saveAutoReplay").click();
+  await page.waitForFunction(() =>
+    (S.settings.capture?.extraAudio || []).length === 0 &&
+    !document.querySelector("#saveAutoReplay")?.disabled);
+  assert.deepEqual(await page.evaluate(() => S.settings.capture.extraAudio || []), []);
+  assert.deepEqual((await result("model")).settings.capture.extraAudio || [], []);
+
   await page.evaluate(() =>
     window.receiveZipline("capture", {
       started: Date.now() - 5000,
@@ -984,10 +1305,11 @@ async function start() {
       config: { ...capture.config, replay: true },
     }),
   );
-  for (const selector of liveControls)
-    await $(selector + '[data-act="replay"]').waitFor({ state: "visible" });
+  await $('#page .primary[data-act="replay"]').waitFor({ state: "visible" });
+  assert.equal(await $('header [data-act^="replay"], #foot [data-act^="replay"], #foot .railReplay').count(), 0);
+  assert.equal(await $("header #timer").isVisible(), true);
   assert.equal(await $('[data-act="bookmark"]').count(), 0);
-  assert.match(await $('header [data-act="replay"]').innerText(), /Share last 30s/);
+  assert.match(await $('#page .primary[data-act="replay"]').innerText(), /Save replay/);
   assert.match(await $("#liveAdvanced").textContent(), /Replay buffer\s*RAM · 30s/);
   assert.match(await $("#liveAdvanced").textContent(), /Frame conversion\s*GPU/);
   const restoredReplay = await page.evaluate(() => {
@@ -1009,6 +1331,9 @@ async function start() {
   await $('#page .primary[data-act="replay"]').click();
   await page.waitForFunction(() => !replayBusy);
   assert.deepEqual(captureRequests, ["bookmark", "replay"]);
+  await page.evaluate(() => window.receiveZipline("action", "replay"));
+  await page.waitForFunction(() => !replayBusy);
+  assert.deepEqual(captureRequests, ["bookmark", "replay", "replay"]);
   await page.evaluate(() => window.receiveZipline("replayFeedback", true));
   assert.equal(await $("#toasts .toast.pending,#toasts .toast.saved").count(), 0);
   assert.match(await $("#toasts .noticeReader").last().innerText(), /Replay saved/);
@@ -1020,6 +1345,8 @@ async function start() {
     assert.doesNotMatch(await $(root).innerHTML(), /disarm/i);
   }
   await page.evaluate(() => window.receiveZipline("capture", null));
+  await $('#foot [data-act="quickStartReplay"]').waitFor({ state: "visible" });
+  assert.equal(await $("main > header").isVisible(), false);
   await $("#captureAdvanced > summary").waitFor({ state: "visible" });
   assert.equal(await page.evaluate(() => capture === null && recordTimer === null), true);
   await page.evaluate(() =>
@@ -1076,15 +1403,15 @@ async function start() {
   }
   await $('[data-act="section"][data-id="upload"]').click();
   assert.equal(await $("#defLocal").count(), 0);
-  assert(await $("#autoUpload").isChecked());
+  assert.equal(await $("#autoUpload").count(), 0);
   assert(await $("#removeAfterUpload").isChecked());
   await $("#removeAfterUpload").uncheck();
   await expandAdvanced("uploadAdvanced", ["#defEnc", "#chunk"]);
   await $("#chunk").selectOption("1");
   await button("saveSettings").click();
   await page.waitForFunction(() =>
-    S.settings.chunk === 1 && S.settings.autoUpload && S.settings.removeAfterUpload === false);
-  assert(await $("#autoUpload").isChecked());
+    S.settings.chunk === 1 && !S.settings.autoUpload && S.settings.removeAfterUpload === false);
+  assert.equal(await $("#autoUpload").count(), 0);
   assert.equal(await $("#removeAfterUpload").isChecked(), false);
   await $('[data-act="section"][data-id="account"]').click();
   await $("#server").fill(host);
@@ -1113,12 +1440,16 @@ async function start() {
   assert.match(await $("#shareNote").getAttribute("title"), /microphone/i);
   assert.equal(requestCount, 0, "Imports and local copies must not upload automatically");
   await button("shareEdit").click();
+  await $("#modal").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => tab), "library");
+  await nav("transfers");
   await page.waitForFunction(
-    () => document.body.innerText.includes("Preview ready"),
+    () => document.querySelector(".transfer .jobStage")?.innerText === "Ready to share",
     {},
     { timeout: 30000 },
   );
   await page.waitForFunction(() => S.jobs.some((j) => j.remote?.id === "file-id" && j.stage === "Done"));
+  assert.equal(notices.at(-1), "Your video is ready");
   const sourceBytes = fs.readFileSync(input);
   assert(Buffer.concat(uploads).equals(sourceBytes));
   assert.equal(clipboard, "https://cdn.example.test/u/test.mkv");
@@ -1129,6 +1460,7 @@ async function start() {
   await nav("cloud");
   await $(".card").first().waitFor();
   assert.equal(await $("#cloudField").count(), 0);
+  assert.equal(await $(".card .clipProcessing").count(), 0, "Cloud previews stay independent of local jobs");
   const loadedCover = () => {
     const node = document.querySelector('.card[data-file="r-file-id"] .poster :is(img,canvas)');
     return node?.tagName === "CANVAS" || !!node?.naturalWidth;
@@ -1160,7 +1492,7 @@ async function start() {
   const assertCopiesIntact = () => {
     assert(!calls.some((s) => s.startsWith("DELETE")));
     assert(sourceBytes.equals(fs.readFileSync(input)));
-    assert(sampleBytes.equals(fs.readFileSync(out)));
+    assert(exportedBytes.equals(fs.readFileSync(out)));
   };
   const discovery = await result("prepareDelete", prepare);
   assert.equal(discovery.token, null);
@@ -1269,7 +1601,7 @@ async function start() {
     assert(original && !original.share, "Deleting only the cloud copy must unlink the local source");
     assert(sourceBytes.equals(fs.readFileSync(input)));
   }
-  assert(fs.readFileSync(out).equals(sampleBytes), "A separate export must survive linked deletion");
+  assert(fs.readFileSync(out).equals(exportedBytes), "A separate export must survive linked deletion");
   assert(requestCount >= 3);
   assert.equal(calls.filter((s) => s.includes("/preview-status")).length, 2);
   console.log(
@@ -1287,16 +1619,74 @@ async function start() {
   assert.equal(requestCount, before + 1);
   assert(Buffer.concat(uploads).equals(fs.readFileSync(out)));
   assert.equal((await result("model")).jobs[0].preview, "direct");
+  assert.equal(notices.at(-1), "Your video is ready");
   assert.equal(clipboard, "https://cdn.example.test/u/short.mp4");
   const hidden = await result("model");
   assert(!hidden.jobs[1].remote);
-  console.log("Single-part upload, preview reuse, range reads and direct-MP4 fallback passed");
+  console.log("Single-part upload, range reads and direct-MP4 fallback passed");
   // A share from the normal editor must send only the selected cut and audio.
   await nav("library");
   await openSource();
   await setGain(1, 50);
   assert.match(await $("#shareNote").innerText(), /selected clip and audio/i);
-  assert(await button("preview").isEnabled(), "Changing gain alone must invalidate original sharing");
+  assert(await button("shareEdit").isEnabled(), "Changing gain alone must allow edited sharing");
+  const trackRows = $('#modal .trackChoice');
+  assert.equal(await trackRows.count(), 2);
+  for (const index of [1, 2]) {
+    const row = $(`.trackChoice[data-index="${index}"]`);
+    const mute = row.locator("button.trackMute");
+    await row.waitFor({ state: "visible" });
+    await mute.waitFor({ state: "visible" });
+    assert.equal(await mute.isEnabled(), true, "Track mute must be enabled");
+    assert.equal(await mute.getAttribute("aria-pressed"), "false");
+    assert.equal(await $("#audio" + index).isChecked(), true);
+    assert.equal(await $("#audio" + index).isVisible(), true);
+    assert.equal(await $("#audio" + index).isEnabled(), true);
+    assert.equal(await $("#volume" + index).isVisible(), true);
+    assert.equal(await $("#volume" + index).isEnabled(), true);
+  }
+  assert.equal(await $("#volume1").inputValue(), "50");
+  assert.equal(await $("#volume2").inputValue(), "100");
+  const firstTrack = $('.trackChoice[data-index="1"]');
+  const firstMute = firstTrack.locator("button.trackMute");
+  const expectTrack1Mute = async (muted) => {
+    assert.equal(await firstMute.getAttribute("aria-pressed"), String(muted));
+    assert.equal(await firstTrack.evaluate((el) => el.classList.contains("is-muted")), muted);
+    assert.equal(await $("#audio1").isChecked(), !muted, "Mute and checkbox must share one state");
+    assert.equal(await $("#volume1").inputValue(), "50", "Mute must preserve track gain");
+    assert.equal(await $("#audio2").isChecked(), true, "Muting one track must not mute another");
+    assert.equal(await $("#volume2").inputValue(), "100");
+    assert.equal(await $('#modal [data-act="playTrim"]').isEnabled(), true,
+      "Trim, volume and mute changes must leave playback enabled");
+  };
+  await firstMute.click();
+  await expectTrack1Mute(true);
+  await page.keyboard.press("Control+z");
+  await expectTrack1Mute(false);
+  await page.keyboard.press("Control+y");
+  await expectTrack1Mute(true);
+  await $("#undoEdit").click();
+  await expectTrack1Mute(false);
+  await $("#redoEdit").click();
+  await expectTrack1Mute(true);
+  await firstMute.click();
+  await expectTrack1Mute(false);
+  await page.setViewportSize({ width: 920, height: 620 });
+  for (const index of [1, 2]) {
+    const row = $(`.trackChoice[data-index="${index}"]`);
+    const mute = row.locator("button.trackMute");
+    assert.equal(await row.isVisible(), true);
+    assert.equal(await mute.isVisible(), true, "Compact viewport must keep track mute visible");
+    assert.equal(await mute.isEnabled(), true, "Compact viewport must keep track mute enabled");
+    assert.equal(await mute.evaluate((el) => {
+      const row = el.closest(".trackChoice");
+      if (!row) return false;
+      const button = el.getBoundingClientRect(), bounds = row.getBoundingClientRect();
+      return button.left >= bounds.left - 1 && button.right <= bounds.right + 1 &&
+        button.top >= bounds.top - 1 && button.bottom <= bounds.bottom + 1;
+    }), true, "Track mute must stay inside its track row");
+  }
+  await large();
   await $("#trimIn").fill("1.5");
   await $("#trimIn").blur();
   await $("#trimOut").fill("2.5");
@@ -1307,23 +1697,30 @@ async function start() {
   await $("#enc").selectOption("libx264");
   assert.equal(await $("#trimIn").inputValue(), "1.5");
   assert.equal(await $("#audio1").isChecked(), false);
-  await button("preview").click();
-  await page.waitForFunction(() => edit?.sample?.key, null, { timeout: 65000 });
-  const editedKey = await page.evaluate(() => edit.sample.key);
-  const editedPath = path.join(run, "data", "media-cache", "preview-" + editedKey + ".mp4");
-  const editedBytes = fs.readFileSync(editedPath);
+  const priorJobs = hidden.jobs.map((j) => j.id);
+  // A plain server may provide no preview endpoint and insufficient file
+  // metadata to confirm a preview. Its published link must still be usable.
+  const callsBeforeEdit = calls.length;
+  omitPreviewSize = true;
+  await button("shareEdit").click();
+  await page.waitForFunction((ids) => S.jobs.some((j) => !ids.includes(j.id) && j.stage === "Done"),
+    priorJobs, { timeout: 30000 });
+  omitPreviewSize = false;
+  const sharedEdit = (await result("model")).jobs.find((j) => !priorJobs.includes(j.id));
+  assert.equal(sharedEdit.preview, "unconfirmed");
+  assert(sharedEdit.remote?.url);
+  assert.equal(calls.slice(callsBeforeEdit).filter((s) => s === "GET /api/user/files/short-id").length, 1);
+  const editedBytes = Buffer.concat(uploads);
+  const editedPath = path.join(run, "edited-upload.mp4");
+  fs.writeFileSync(editedPath, editedBytes);
+  checkVoiceOnly(editedPath);
   const editedMeta = JSON.parse(execFileSync("ffprobe", [
     "-v", "error", "-show_format", "-show_streams", "-of", "json", editedPath,
   ], { windowsHide: true }));
   assert(Math.abs(Number(editedMeta.format.duration) - 1) < 0.1);
   assert.deepEqual(editedMeta.streams.map((s) => s.codec_name), ["h264", "aac"]);
-  const priorJobs = hidden.jobs.map((j) => j.id);
-  await button("shareEdit").click();
-  await page.waitForFunction((ids) => S.jobs.some((j) => !ids.includes(j.id) && j.stage === "Done"),
-    priorJobs, { timeout: 30000 });
-  assert(Buffer.concat(uploads).equals(editedBytes), "Sharing must reuse the exact edited preview");
   assert(!Buffer.concat(uploads).equals(fs.readFileSync(input)), "Edit leaked the full recording");
-  assert(fs.readFileSync(out).equals(sampleBytes), "Local export changed during sharing");
+  assert(fs.readFileSync(out).equals(exportedBytes), "Local export changed during sharing");
 
   // Reuse the generated MP4 for every row. The second game occurs only on page two,
   // between the last two clips of the first game. Short.mp4 has no game.
@@ -1362,6 +1759,9 @@ async function start() {
   await $('.card[data-file="r-game-59"] .poster').click();
   const cloudClip = (i) => $('#modal[open] [data-act="download"][data-id="r-game-' + i + '"]').waitFor();
   await cloudClip(59);
+  await checkLightDismissal();
+  await $('.card[data-file="r-game-59"] .poster').click();
+  await cloudClip(59);
   await button("viewer-next", "#modal").click();
   await cloudClip(61);
   assert(await button("viewer-next", "#modal").isDisabled());
@@ -1371,7 +1771,58 @@ async function start() {
   await $("#modal").waitFor({ state: "hidden" });
   await clearGame();
   assert.deepEqual(await cardIds(), unfiltered);
-  gameFiles = [];
+
+  // Deleting a lower card must preserve the grid's scroll position.
+  const scrollFiles = Array.from({ length: 48 }, (_, i) => ({
+    id: "scroll-" + i,
+    name: "scroll-" + i + ".mp4",
+    originalName: "Scroll replay " + i + ".mp4",
+    createdAt: new Date(Date.UTC(2026, 11, 27, 0, 0, -i)).toISOString(),
+    type: "video/mp4", size: editedBytes.length, views: 0, favorite: false,
+  }));
+  await page.waitForFunction(() => loadingPages.size === 0 && selectedGame === "" && tab === "cloud");
+  await page.evaluate(() => clearPageCache());
+  gameFiles = scrollFiles;
+  try {
+    await button("refresh").click();
+    await $('.card[data-file="r-scroll-47"]').waitFor({ state: "attached" });
+    const initialScroll = await page.evaluate(() => {
+      const page = document.querySelector("#page");
+      const max = page.scrollHeight - page.clientHeight;
+      page.scrollTop = Math.min(900, Math.max(0, max - 1));
+      return { top: page.scrollTop, max };
+    });
+    assert(initialScroll.top > 500 && initialScroll.max > initialScroll.top,
+      "Synthetic grid must provide a substantial nonzero scroll position");
+    const deletedId = "r-scroll-35";
+    const deletedCard = $('.card[data-file="' + deletedId + '"]');
+    await deletedCard.evaluate((c) => c.scrollIntoView({ block: "center" }));
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    await button("more", '.card[data-file="' + deletedId + '"]').click();
+    await button("delete", "#popup").click();
+    await $("#confirmDelete:enabled").waitFor();
+    const beforeScroll = await page.evaluate(() => {
+      const page = document.querySelector("#page");
+      return { top: page.scrollTop, max: page.scrollHeight - page.clientHeight };
+    });
+    assert(beforeScroll.top > 500, "Delete review must retain a nonzero grid scroll position");
+    const callsBeforeDelete = calls.length;
+    await $("#confirmDelete").click();
+    await page.waitForFunction((id) =>
+      !deleteBusy && loadingPages.size === 0 && !document.querySelector("#page .loading") &&
+      !document.querySelector('.card[data-file="' + id + '"]'), deletedId);
+    assert.equal(await deletedCard.count(), 0);
+    assert(calls.slice(callsBeforeDelete).includes("DELETE /api/user/files/scroll-35"));
+    const afterScroll = await page.evaluate(() => {
+      const page = document.querySelector("#page");
+      return { top: page.scrollTop, max: page.scrollHeight - page.clientHeight };
+    });
+    const expectedScroll = Math.min(beforeScroll.top, afterScroll.max);
+    assert(afterScroll.top > 0 && Math.abs(afterScroll.top - expectedScroll) <= 2,
+      "Deletion must preserve scrollTop, clamped only to the new bottom");
+  } finally {
+    gameFiles = [];
+  }
   console.log("Cloud Games, original names, pagination and filtered viewer navigation passed");
   await nav("settings");
   await button("disconnect").click();
@@ -1396,14 +1847,14 @@ async function start() {
   await recordingPoster.click();
   await $("#highlightToggle").click();
   await $('[data-highlight-check="1"]').uncheck();
-  assert.equal(await $("#exportHighlights").innerText(), "Share 2 highlights");
-  assert.match(await $(".highlightSummary").innerText(), /when you connect/i);
-  assert.match(await $(".highlightSummary").innerText(), /local copies stay/i);
+  assert.equal(await $("#exportHighlights").innerText(), "Export 2 highlights");
+  assert.match(await $(".highlightSummary").innerText(), /separate files on this PC/i);
+  assert.doesNotMatch(await $(".highlightSummary").innerText(), /upload|when you connect/i);
   await page.keyboard.press("Escape");
   await $("#modal").waitFor({ state: "hidden" });
   await nav("settings");
   await $('[data-act="section"][data-id="upload"]').click();
-  await $("#autoUpload").uncheck();
+  assert.equal(await $("#autoUpload").count(), 0);
   assert(await $("#removeAfterUpload").isEnabled(), "Manual shares use the same cleanup setting");
   assert.equal(await $("#removeAfterUpload").isChecked(), false, "Keep the user's cleanup preference");
   await button("saveSettings").click();
@@ -1488,20 +1939,7 @@ async function start() {
     assert.deepEqual(probe.streams.map((s) => s.codec_name), ["h264", "aac"]);
     // Both the original mix and a single selected track encode as stereo AAC.
     // Check the actual tones to catch accidental inclusion of the Voice track.
-    const pcm = execFileSync("ffmpeg", [
-      "-v", "error", "-i", output, "-ss", "0.5", "-t", "1", "-vn",
-      "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
-    ], { windowsHide: true });
-    const tone = (hz) => {
-      let sine = 0, cosine = 0;
-      for (let i = 0; i < pcm.length / 2; i++) {
-        const phase = 2 * Math.PI * hz * i / 8000;
-        const sample = pcm.readInt16LE(i * 2);
-        sine += sample * Math.sin(phase);
-        cosine += sample * Math.cos(phase);
-      }
-      return Math.hypot(sine, cosine) / (pcm.length / 2);
-    };
+    const tone = measureTones(output);
     assert(tone(360) > 150 && tone(760) < 30, file + " must contain only Game audio");
     console.log("Local highlight passed", file, probe.format.duration, "s, Game audio");
   }

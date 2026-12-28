@@ -7,7 +7,7 @@ use cpal::{
 };
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
     mem::{size_of, ManuallyDrop},
     process::ChildStdin,
@@ -76,21 +76,41 @@ fn selectable_names<T>(devices: &[(String, T)]) -> Vec<String> {
         .collect()
 }
 
-fn exact_device<T>(
-    devices: Vec<(String, T)>,
+fn device_index<T>(
+    devices: &[(String, T)],
     requested: &str,
     direction: &str,
-) -> Result<T> {
+) -> Result<usize> {
     let mut matches = devices
-        .into_iter()
-        .filter(|(name, _)| name.as_str() == requested);
-    let Some((_, device)) = matches.next() else {
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| name.as_str() == requested);
+    let Some((index, _)) = matches.next() else {
         bail!("The selected audio {direction} device is unavailable. Refresh the device list and choose it again.");
     };
     if matches.next().is_some() {
         bail!("The selected audio {direction} device name is ambiguous. Rename it in Windows Sound settings or choose another device.");
     }
-    Ok(device)
+    Ok(index)
+}
+
+#[cfg(test)]
+fn exact_device<T>(
+    mut devices: Vec<(String, T)>,
+    requested: &str,
+    direction: &str,
+) -> Result<T> {
+    let index = device_index(&devices, requested, direction)?;
+    Ok(devices.swap_remove(index).1)
+}
+
+fn take_exact_device<T>(
+    devices: &mut Vec<(String, T)>,
+    requested: &str,
+    direction: &str,
+) -> Result<(String, T)> {
+    let index = device_index(devices, requested, direction)?;
+    Ok(devices.swap_remove(index))
 }
 
 pub fn devices() -> Result<serde_json::Value> {
@@ -104,36 +124,11 @@ pub fn devices() -> Result<serde_json::Value> {
 }
 
 impl Input {
-    fn open(loopback: bool, device_name: &str) -> Result<Self> {
-        let host = cpal::default_host();
-        let (device, config) = if loopback {
-            let d = if device_name.is_empty() {
-                host.default_output_device().context(
-                    "Choose speakers or headphones in Windows Sound settings, or turn off System audio.",
-                )?
-            } else {
-                exact_device(
-                    named_devices(host.output_devices()?)?,
-                    device_name,
-                    "output",
-                )?
-            };
-            let c = d.default_output_config()?;
-            (d, c)
+    fn open(loopback: bool, device: cpal::Device) -> Result<Self> {
+        let config = if loopback {
+            device.default_output_config()?
         } else {
-            let d = if device_name.is_empty() {
-                host.default_input_device().context(
-                    "Choose a microphone in Windows Sound settings, or turn off Microphone.",
-                )?
-            } else {
-                exact_device(
-                    named_devices(host.input_devices()?)?,
-                    device_name,
-                    "input",
-                )?
-            };
-            let c = d.default_input_config()?;
-            (d, c)
+            device.default_input_config()?
         };
         let channels = config.channels() as usize;
         let rate = config.sample_rate().0;
@@ -395,6 +390,247 @@ fn validate_audio_route(system: bool, game_pid: Option<u32>) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Input,
+    Output,
+}
+
+impl Direction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+        }
+    }
+}
+
+enum PlannedInput<T> {
+    Process(u32),
+    Cpal {
+        loopback: bool,
+        name: String,
+        device: T,
+    },
+}
+
+#[derive(Default)]
+struct DeviceCatalog {
+    inputs: Option<Vec<(String, cpal::Device)>>,
+    outputs: Option<Vec<(String, cpal::Device)>>,
+}
+
+impl DeviceCatalog {
+    fn take(
+        &mut self,
+        host: &cpal::Host,
+        direction: Direction,
+        requested: &str,
+    ) -> Result<(String, cpal::Device)> {
+        let devices = match direction {
+            Direction::Input => {
+                if self.inputs.is_none() {
+                    self.inputs = Some(named_devices(host.input_devices()?)?);
+                }
+                self.inputs.as_mut().unwrap()
+            }
+            Direction::Output => {
+                if self.outputs.is_none() {
+                    self.outputs = Some(named_devices(host.output_devices()?)?);
+                }
+                self.outputs.as_mut().unwrap()
+            }
+        };
+        take_exact_device(devices, requested, direction.label())
+    }
+}
+
+fn default_cpal_device(
+    host: &cpal::Host,
+    direction: Direction,
+) -> Result<(String, cpal::Device)> {
+    let device = match direction {
+        Direction::Input => host.default_input_device().context(
+            "Choose a microphone in Windows Sound settings, or turn off Microphone.",
+        )?,
+        Direction::Output => host.default_output_device().context(
+            "Choose speakers or headphones in Windows Sound settings, or turn off System audio.",
+        )?,
+    };
+    let name = device
+        .name()
+        .ok()
+        .filter(|name| !name.is_empty())
+        .with_context(|| {
+            format!(
+                "Windows couldn't identify the default audio {} device. Choose a device explicitly.",
+                direction.label()
+            )
+        })?;
+    Ok((name, device))
+}
+
+fn claim_endpoint(
+    opened: &mut BTreeSet<String>,
+    name: &str,
+    direction: Direction,
+) -> Result<()> {
+    if !opened.insert(name.to_owned()) {
+        bail!(
+            "Duplicate audio {} device '{}'. Choose a different device for each track.",
+            direction.label(),
+            name
+        );
+    }
+    Ok(())
+}
+
+fn resolve_device<T>(
+    direction: Direction,
+    requested: &str,
+    opened: &mut BTreeSet<String>,
+    default_device: &mut impl FnMut(Direction) -> Result<(String, T)>,
+    exact_device: &mut impl FnMut(Direction, &str) -> Result<(String, T)>,
+) -> Result<(String, T)> {
+    if requested.is_empty() {
+        let (name, device) = default_device(direction)?;
+        claim_endpoint(opened, &name, direction)?;
+        Ok((name, device))
+    } else {
+        // Claim before lookup so duplicate errors do not depend on device order.
+        claim_endpoint(opened, requested, direction)?;
+        exact_device(direction, requested)
+    }
+}
+
+fn resolve_inputs<T>(
+    system: bool,
+    mic: bool,
+    game_pid: Option<u32>,
+    mic_device: &str,
+    output_device: &str,
+    extra_audio: &[crate::capture::AudioDevice],
+    mut default_device: impl FnMut(Direction) -> Result<(String, T)>,
+    mut exact_device: impl FnMut(Direction, &str) -> Result<(String, T)>,
+) -> Result<Vec<PlannedInput<T>>> {
+    let mut planned = Vec::with_capacity(
+        usize::from(system) + usize::from(mic) + extra_audio.len(),
+    );
+    let mut opened_inputs = BTreeSet::new();
+    let mut opened_outputs = BTreeSet::new();
+
+    if system {
+        match game_pid {
+            Some(pid) => planned.push(PlannedInput::Process(pid)),
+            None => {
+                let (name, device) = resolve_device(
+                    Direction::Output,
+                    output_device,
+                    &mut opened_outputs,
+                    &mut default_device,
+                    &mut exact_device,
+                )?;
+                planned.push(PlannedInput::Cpal {
+                    loopback: true,
+                    name,
+                    device,
+                });
+            }
+        }
+    }
+    if mic {
+        let (name, device) = resolve_device(
+            Direction::Input,
+            mic_device,
+            &mut opened_inputs,
+            &mut default_device,
+            &mut exact_device,
+        )?;
+        planned.push(PlannedInput::Cpal {
+            loopback: false,
+            name,
+            device,
+        });
+    }
+    for extra in extra_audio {
+        let direction = match extra.kind.as_str() {
+            "input" => Direction::Input,
+            "output" => Direction::Output,
+            _ => bail!(
+                "Unknown extra audio device kind '{}'. Use 'input' or 'output'.",
+                extra.kind
+            ),
+        };
+        if extra.name.is_empty() {
+            bail!("Extra audio {} device name cannot be empty.", direction.label());
+        }
+        let opened = match direction {
+            Direction::Input => &mut opened_inputs,
+            Direction::Output => &mut opened_outputs,
+        };
+        let (name, device) = resolve_device(
+            direction,
+            &extra.name,
+            opened,
+            &mut default_device,
+            &mut exact_device,
+        )?;
+        planned.push(PlannedInput::Cpal {
+            loopback: direction == Direction::Output,
+            name,
+            device,
+        });
+    }
+    Ok(planned)
+}
+
+fn open_inputs(
+    system: bool,
+    mic: bool,
+    game_pid: Option<u32>,
+    mic_device: &str,
+    output_device: &str,
+    extra_audio: &[crate::capture::AudioDevice],
+) -> Result<Vec<Input>> {
+    let host = cpal::default_host();
+    let mut catalog = DeviceCatalog::default();
+    // Resolve every route before starting any stream. If a later open fails,
+    // this vector drops all streams that were already opened.
+    let planned = resolve_inputs(
+        system,
+        mic,
+        game_pid,
+        mic_device,
+        output_device,
+        extra_audio,
+        |direction| default_cpal_device(&host, direction),
+        |direction, name| catalog.take(&host, direction, name),
+    )?;
+    let tracks = planned.len();
+    let mut inputs = Vec::with_capacity(tracks);
+    for (index, input) in planned.into_iter().enumerate() {
+        let opened = match input {
+            PlannedInput::Process(pid) => Input::open_process(pid).with_context(|| {
+                format!("Couldn't open game audio on track {} of {}.", index + 1, tracks)
+            }),
+            PlannedInput::Cpal {
+                loopback,
+                name,
+                device,
+            } => Input::open(loopback, device).with_context(|| {
+                format!(
+                    "Couldn't open audio device '{}' on track {} of {}.",
+                    name,
+                    index + 1,
+                    tracks
+                )
+            }),
+        };
+        inputs.push(opened?);
+    }
+    Ok(inputs)
+}
+
 // A device may take longer to open than its partner. Count startup time once
 // for all inputs and fill the gap before the first common PCM sample.
 fn startup_silence(out: &mut impl Write, tracks: usize, delay: Duration) -> std::io::Result<()> {
@@ -405,6 +641,24 @@ fn startup_silence(out: &mut impl Write, tracks: usize, delay: Duration) -> std:
         let n = remaining.min(zero.len());
         out.write_all(&zero[..n])?;
         remaining -= n;
+    }
+    Ok(())
+}
+
+fn interleave(pcm: &[[[i16; 2]; 480]], raw: &mut Vec<u8>) {
+    for frame in 0..480 {
+        for track in pcm {
+            for sample in track[frame] {
+                raw.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn validate_track_count(system: bool, mic: bool, extras: usize) -> Result<()> {
+    let total = usize::from(system) + usize::from(mic) + extras;
+    if !(1..=8).contains(&total) {
+        bail!("Audio capture needs between 1 and 8 tracks. Selected {total}.");
     }
     Ok(())
 }
@@ -421,50 +675,50 @@ pub fn feed(
     mic_device: String,
     output_device: String,
     epoch: Instant,
+    extra_audio: Vec<crate::capture::AudioDevice>,
 ) -> Result<()> {
     validate_audio_route(system, game_pid)?;
+    crate::capture::validate_extra_audio(&extra_audio)?;
+    validate_track_count(system, mic, extra_audio.len())?;
     let (ready, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
-        let mut inputs = Vec::new();
-        if system {
-            let input = match game_pid {
-                Some(pid) => Input::open_process(pid),
-                None => Input::open(true, &output_device),
-            };
-            match input {
-                Ok(input) => inputs.push(input),
-                Err(e) => {
+        let mut inputs = match open_inputs(
+            system,
+            mic,
+            game_pid,
+            &mic_device,
+            &output_device,
+            &extra_audio,
+        ) {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                let _ = ready.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
+        // Poll every process source before clearing any queue so all tracks
+        // discard the same startup interval.
+        for input in &inputs {
+            if let Source::Process(process) = &input.source {
+                if let Err(e) = process.poll(&input.queue) {
                     let _ = ready.send(Err(format!("{e:#}")));
                     return;
                 }
             }
         }
-        if mic {
-            match Input::open(false, &mic_device) {
-                Ok(input) => inputs.push(input),
-                Err(e) => {
-                    let _ = ready.send(Err(e.to_string()));
-                    return;
-                }
-            }
-        }
-        // Discard input collected while a second device was still opening.
         for input in &inputs {
-            if let Source::Process(process) = &input.source {
-                if let Err(e) = process.poll(&input.queue) {
-                    let _ = ready.send(Err(e.to_string()));
-                    return;
-                }
-            }
             input.queue.lock().clear();
         }
         let synchronized = Instant::now();
-        let _ = ready.send(Ok(()));
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
         if startup_silence(&mut pipe, inputs.len(), synchronized.duration_since(epoch)).is_err() {
             return;
         }
-        let mut pcm = vec![[[0_i16; 2]; 480]; inputs.len()];
-        let mut raw = Vec::with_capacity(480 * 4 * inputs.len());
+        let tracks = inputs.len();
+        let mut pcm = vec![[[0_i16; 2]; 480]; tracks];
+        let mut raw = Vec::with_capacity(480 * 4 * tracks);
         let tick = Duration::from_millis(10);
         let mut next = synchronized + Duration::from_millis(35);
         while !stop.load(Ordering::Acquire) {
@@ -478,22 +732,24 @@ pub fn feed(
             }
             for (i, s) in inputs.iter_mut().enumerate() {
                 if s.failed.load(Ordering::Relaxed) {
-                    *problem.lock()="Audio device disconnected. Check Windows sound settings before recording again.".to_string();
+                    *problem.lock() = format!(
+                        "Audio device disconnected on track {} of {}. Check Windows sound settings before recording again.",
+                        i + 1,
+                        tracks
+                    );
                     return;
                 }
                 if let Err(e) = s.block(&mut pcm[i]) {
-                    *problem.lock() = format!("ZP control stopped recording audio. {e:#}");
+                    *problem.lock() = format!(
+                        "ZP control stopped recording audio on track {} of {}. {e:#}",
+                        i + 1,
+                        tracks
+                    );
                     return;
                 }
             }
             raw.clear();
-            for frame in 0..480 {
-                for channel in &pcm {
-                    for sample in channel[frame] {
-                        raw.extend_from_slice(&sample.to_le_bytes());
-                    }
-                }
-            }
+            interleave(&pcm, &mut raw);
             if pipe.write_all(&raw).is_err() {
                 break;
             }
@@ -507,7 +763,18 @@ pub fn feed(
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_device, selectable_names, validate_audio_route};
+    use anyhow::Result;
+    use super::{
+        claim_endpoint, exact_device, interleave, resolve_inputs, selectable_names,
+        validate_audio_route, validate_track_count, Direction, PlannedInput,
+    };
+
+    fn extra(kind: &str, name: &str) -> crate::capture::AudioDevice {
+        crate::capture::AudioDevice {
+            kind: kind.to_string(),
+            name: name.to_string(),
+        }
+    }
 
     #[test]
     fn padding_matches_the_number_of_pcm_channels_and_stays_bounded() {
@@ -516,6 +783,9 @@ mod tests {
             (1, 35, 6720),
             (2, 137, 52608),
             (2, 30000, 3072000),
+            (3, 35, 20160),
+            (8, 1, 1536),
+            (8, 30000, 12288000),
         ] {
             let mut out = Vec::new();
             super::startup_silence(&mut out, tracks, std::time::Duration::from_millis(millis))
@@ -570,5 +840,205 @@ mod tests {
             "input"
         )
         .is_err());
+    }
+
+    #[test]
+    fn duplicate_claims_are_scoped_to_direction() {
+        let mut outputs = std::collections::BTreeSet::new();
+        claim_endpoint(&mut outputs, "Speakers", Direction::Output).unwrap();
+        assert!(claim_endpoint(&mut outputs, "Speakers", Direction::Output).is_err());
+        let mut inputs = std::collections::BTreeSet::new();
+        claim_endpoint(&mut inputs, "Speakers", Direction::Input).unwrap();
+    }
+
+    #[test]
+    fn track_count_allows_extras_only_and_rejects_empty_or_nine_tracks() {
+        assert!(validate_track_count(false, false, 1).is_ok());
+        assert!(validate_track_count(false, false, 8).is_ok());
+        assert!(validate_track_count(true, true, 6).is_ok());
+        assert!(validate_track_count(false, false, 0).is_err());
+        assert!(validate_track_count(false, false, 9).is_err());
+        assert!(validate_track_count(true, true, 7).is_err());
+    }
+
+    #[test]
+    fn default_primary_rejects_extra_with_effective_default_name() {
+        for (system, mic, kind, direction) in [
+            (true, false, "output", Direction::Output),
+            (false, true, "input", Direction::Input),
+        ] {
+            let extras = vec![extra(kind, "Default")];
+            let result = resolve_inputs(
+                system,
+                mic,
+                None,
+                "",
+                "",
+                &extras,
+                |actual| {
+                    assert_eq!(actual, direction);
+                    Ok(("Default".to_string(), 1))
+                },
+                |_, _| -> Result<(String, usize)> {
+                    panic!("duplicate must be rejected before device lookup")
+                },
+            );
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Duplicate audio"));
+        }
+    }
+
+    #[test]
+    fn explicit_primary_and_duplicate_extras_are_rejected() {
+        let extras = vec![extra("output", "Speakers")];
+        let result = resolve_inputs(
+            true,
+            false,
+            None,
+            "",
+            "Speakers",
+            &extras,
+            |_| -> Result<(String, usize)> { panic!("named primary used default") },
+            |_, name| Ok((name.to_string(), 1)),
+        );
+        assert!(result.err().unwrap().to_string().contains("Duplicate audio"));
+
+        let extras = vec![extra("input", "Mic"), extra("input", "Mic")];
+        let result = resolve_inputs(
+            false,
+            false,
+            None,
+            "",
+            "",
+            &extras,
+            |_| -> Result<(String, usize)> { panic!("extra used default") },
+            |_, name| Ok((name.to_string(), 1)),
+        );
+        assert!(result.err().unwrap().to_string().contains("Duplicate audio"));
+    }
+
+    #[test]
+    fn missing_and_ambiguous_explicit_devices_never_use_default() {
+        for error in ["missing", "ambiguous"] {
+            let extras = vec![extra("input", "Mic")];
+            let result = resolve_inputs(
+                false,
+                false,
+                None,
+                "",
+                "",
+                &extras,
+                |_| -> Result<(String, usize)> { panic!("missing device used default") },
+                |_, _| -> Result<(String, usize)> {
+                    anyhow::bail!("selected device is {error}")
+                },
+            );
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                format!("selected device is {error}")
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_primary_does_not_claim_or_open_its_device() {
+        let extras = vec![extra("input", "Mic"), extra("output", "Speakers")];
+        let planned = resolve_inputs(
+            false,
+            false,
+            None,
+            "Mic",
+            "Speakers",
+            &extras,
+            |_| -> Result<(String, usize)> { panic!("disabled primary used default") },
+            |direction, name| {
+                Ok((
+                    name.to_string(),
+                    if direction == Direction::Input { 1 } else { 2 },
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(planned.len(), 2);
+        match &planned[0] {
+            PlannedInput::Cpal {
+                loopback,
+                name,
+                device,
+            } => {
+                assert!(!loopback);
+                assert_eq!(name, "Mic");
+                assert_eq!(*device, 1);
+            }
+            _ => panic!("missing extra input"),
+        }
+        match &planned[1] {
+            PlannedInput::Cpal {
+                loopback,
+                name,
+                device,
+            } => {
+                assert!(loopback);
+                assert_eq!(name, "Speakers");
+                assert_eq!(*device, 2);
+            }
+            _ => panic!("missing extra output"),
+        }
+    }
+
+    #[test]
+    fn process_loopback_does_not_claim_an_output_endpoint() {
+        let extras = vec![extra("output", "Speakers")];
+        let planned = resolve_inputs(
+            true,
+            false,
+            Some(42),
+            "",
+            "",
+            &extras,
+            |_| -> Result<(String, usize)> { panic!("process capture used default output") },
+            |direction, name| {
+                assert_eq!(direction, Direction::Output);
+                Ok((name.to_string(), 9))
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            planned.first(),
+            Some(PlannedInput::Process(42))
+        ));
+        assert!(matches!(
+            &planned[1],
+            PlannedInput::Cpal {
+                loopback: true,
+                device: 9,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn interleaving_preserves_track_then_stereo_order() {
+        let mut pcm = vec![[[0_i16; 2]; 480]; 3];
+        pcm[0][0] = [1, 2];
+        pcm[1][0] = [3, 4];
+        pcm[2][0] = [-5, 6];
+        pcm[0][1] = [7, 8];
+        pcm[1][1] = [9, 10];
+        pcm[2][1] = [11, 12];
+        let mut raw = Vec::new();
+        interleave(&pcm, &mut raw);
+        let samples: Vec<i16> = raw
+            .chunks_exact(2)
+            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+            .collect();
+        assert_eq!(
+            &samples[..12],
+            &[1, 2, 3, 4, -5, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(raw.len(), 480 * 4 * 3);
     }
 }

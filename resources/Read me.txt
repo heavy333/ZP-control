@@ -1,4 +1,4 @@
-ZP control 0.2.2
+ZP control 0.3.0
 Windows 10 and 11, x64
 
 Setup installs ZP control for your Windows account. The installed edition checks
@@ -18,20 +18,21 @@ is on by default. From a recognized game, use Ctrl+Shift+F8 to start replay,
 Ctrl+Shift+F10 to save a clip and Ctrl+Shift+F9 to stop. With replay off,
 Ctrl+Shift+F9 starts or stops a full recording.
 
-Local recording and editing work offline. To upload, open Settings and connect
-to your own Zipline server. Saved replays and exported highlights can upload
-automatically, including clips waiting from an offline session. Check Settings
-> Sharing before connecting. By default, eligible local copies are removed
-after verification. A full recording stays local until you share it.
+Replays, recordings and exported highlights stay in On this PC. Open a clip,
+press play and adjust each track as you listen. Choose Play selection to
+check your cut. Click Share on Zipline to upload it. Connecting to a server
+never uploads saved clips on its own.
+To keep local originals after sharing, clear Remove local clips after
+verification under Settings > Sharing.
 
 For an offline check, run this in PowerShell from the app folder.
 & '.\ZP control.exe' --self-check
 
 Guide: https://github.com/heavy333/ZP-control/tree/main/wiki
-Source: https://github.com/heavy333/ZP-control/tree/v0.2.2
+Source: https://github.com/heavy333/ZP-control/tree/v0.3.0
 
 ZP control is distributed under the MIT license. See LICENSE.txt and licenses.
 The separate FFmpeg and FFprobe programs come from Gyan's FFmpeg 9.1 essentials
 build. See media/LICENSE and media/README.txt for their license, build settings
 and component versions. The matching FFmpeg source archive is available at
-https://github.com/heavy333/ZP-control/releases/download/v0.2.2/FFmpeg-9.1-source.tar.gz
+https://github.com/heavy333/ZP-control/releases/download/v0.3.0/FFmpeg-9.1-source.tar.gz

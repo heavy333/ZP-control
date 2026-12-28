@@ -74,15 +74,13 @@ pub struct Remote {
     pub size: u64,
     pub kind: String,
     pub pending: bool,
+    #[serde(default)]
+    pub processing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "load_receipt")]
     pub video_receipt: Option<String>,
 }
 
-pub(crate) enum ClipCheck {
-    Original,
-    Automatic,
-}
-
+const PUBLICATION: &str = "x-zipline-publication";
 const VIDEO_RECEIPT: &str = "x-zipline-video-receipt";
 
 // Absence means legacy byte comparison. A malformed receipt must never become
@@ -380,28 +378,17 @@ impl Api {
         remote: &Remote,
         path: &Path,
         cancel: &Cancel,
-        check: ClipCheck,
     ) -> Result<File> {
         cancelled(cancel)?;
-        ensure!(!remote.pending && remote.size > 0, "Upload is incomplete.");
-        // Revalidate the persisted proof on every retry. Legacy manual deletion
-        // always requires the original bytes, regardless of optional metadata.
-        let receipt = match check {
-            ClipCheck::Original => None,
-            ClipCheck::Automatic => remote.receipt()?,
-        };
+        ensure!(!remote.pending && !remote.processing && remote.size > 0, "Upload is incomplete.");
+        // Manual deletion of a linked original requires a byte-for-byte match.
         let mut file = pin_clip(path)?;
         ensure!(file.metadata()?.len() == remote.size, "Clip size changed.");
-        let stored_size = receipt.as_ref().map_or(remote.size, |r| r.stored_size);
         let response = self
             .raw(&remote.id, None)
             .map_err(|_| anyhow::anyhow!("Could not retrieve the uploaded clip."))?;
-        require_full_clip(response.status(), response.headers(), response.content_length(), stored_size)?;
-        if let Some(proof) = receipt {
-            proof.verify(&mut file, response, remote.size, cancel)?;
-        } else {
-            compare_clip(&mut file, response, remote.size, cancel)?;
-        }
+        require_full_clip(response.status(), response.headers(), response.content_length(), remote.size)?;
+        compare_clip(&mut file, response, remote.size, cancel)?;
         Ok(file)
     }
     pub(crate) fn verify_recording_upload(
@@ -412,7 +399,7 @@ impl Api {
     ) -> Result<()> {
         cancelled(cancel)?;
         ensure!(
-            !remote.pending && remote.kind == "video/mp4" && remote.size > 0,
+            !remote.pending && !remote.processing && remote.kind == "video/mp4" && remote.size > 0,
             "Upload is incomplete."
         );
         let receipt = remote.receipt()?;
@@ -502,6 +489,7 @@ impl Api {
                     .post(self.endpoint(route))
                     .timeout(Duration::from_secs(600))
                     .header(AUTHORIZATION, &self.token)
+                    .header(PUBLICATION, "wait")
                     .header("x-zipline-original-name", "true");
                 if partial {
                     request = request
@@ -545,6 +533,11 @@ impl Api {
                 } else {
                     "Could not send this chunk."
                 })?;
+                if last && response.status() == StatusCode::ACCEPTED
+                    && response.headers().get(PUBLICATION).is_some_and(|s| s == "processing")
+                {
+                    return Self::awaiting_publication(&parse(response)?, total);
+                }
                 let video_receipt = if last { receipt_header(response.headers()) } else { None };
                 let r = parse(response)?;
                 if last {
@@ -559,6 +552,7 @@ impl Api {
                         size: total,
                         kind: f["type"].as_str().unwrap_or(&mime).into(),
                         pending: f["pending"] == true,
+                        processing: false,
                         video_receipt,
                     };
                     if remote.receipt().is_err() {
@@ -577,6 +571,51 @@ impl Api {
             }
         }
     }
+    /// A processing response acknowledges storage, without releasing a share link.
+    /// Only the authenticated file endpoint on this same server can finish the job.
+    fn awaiting_publication(reply: &Value, size: u64) -> Result<Remote> {
+        let files = reply["processing"].as_array().context("Missing processing receipt.")?;
+        ensure!(files.len() == 1, "Ambiguous processing receipt.");
+        let id = text(&files[0], "id")?;
+        part(id)?;
+        let kind = text(&files[0], "type")?;
+        ensure!(kind.starts_with("video/"), "Unexpected processing media type.");
+        Ok(Remote {
+            id: id.into(), name: String::new(), raw: String::new(), url: String::new(),
+            kind: kind.into(), size, pending: false, processing: true, video_receipt: None,
+        })
+    }
+
+    pub fn published(&self, remote: &Remote) -> Result<Option<Remote>> {
+        ensure!(remote.processing, "This upload is not awaiting publication.");
+        let response = self.get(&format!("user/files/{}", part(&remote.id)?))
+            .header(PUBLICATION, "wait")
+            .send()?;
+        let status = response.status();
+        let marker = response.headers().get(PUBLICATION).and_then(|v| v.to_str().ok());
+        if status == StatusCode::ACCEPTED && marker == Some("processing") {
+            return Ok(None);
+        }
+        ensure!(
+            status == StatusCode::OK && marker == Some("ready"),
+            "Publication unconfirmed. Retry to recheck this upload."
+        );
+        let receipt = receipt_header(response.headers());
+        let file = parse(response)?;
+        ensure!(file["id"] == remote.id && file["type"] == "video/mp4",
+            "The published video did not match this upload.");
+        let (url, raw) = self.links(&file)?;
+        let mut ready = Remote {
+            id: remote.id.clone(), name: text(&file, "name")?.into(),
+            url, raw, size: remote.size, kind: "video/mp4".into(),
+            pending: false, processing: false, video_receipt: receipt,
+        };
+        if ready.receipt().is_err() {
+            ready.video_receipt = Some(String::new());
+        }
+        Ok(Some(ready))
+    }
+
     pub fn assembled(&self, id: &str) -> Result<bool> {
         let rows = parse(self.get("user/files/incomplete").send()?)?;
         let row = rows
@@ -596,21 +635,16 @@ impl Api {
             }
         }
     }
-    pub fn preview(&self, f: &Remote, addon: &mut bool) -> Result<String> {
+    pub fn preview(&self, f: &Remote) -> Result<String> {
         let route = format!("user/files/{}", part(&f.id)?);
-        if *addon {
-            let response = self.get(&(route.clone() + "/preview-status")).send()?;
-            if matches!(response.status().as_u16(), 404 | 405) {
-                *addon = false
-            } else {
-                let v = parse(response)?;
-                if let Some(
-                    s @ ("ready" | "processing" | "failed" | "direct" | "unavailable"
-                    | "unconfirmed"),
-                ) = v["state"].as_str()
-                {
-                    return Ok(s.to_owned());
-                }
+        let response = self.get(&format!("{route}/preview-status")).send()?;
+        if !matches!(response.status().as_u16(), 404 | 405) {
+            let v = parse(response)?;
+            if let Some(
+                s @ ("ready" | "processing" | "failed" | "direct" | "unavailable" | "unconfirmed"),
+            ) = v["state"].as_str()
+            {
+                return Ok(s.to_owned());
             }
         }
         let item = parse(self.get(&route).send()?)?;
@@ -645,6 +679,7 @@ fn require_full_clip(
     Ok(())
 }
 
+#[cfg(test)]
 impl VideoReceipt {
     fn verify(
         &self,
@@ -873,6 +908,27 @@ mod tests {
     const SOURCE: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const STORED: &str = "f674b179732bb8c3f3c684c4800674318b074c9eaa28e8e1a8fbbd6da9564344";
 
+    #[test]
+    fn processing_keeps_only_the_id_until_publication() {
+        let reply = json!({"processing": [{
+            "id": "accepted-id", "type": "video/mp4", "name": "source.mp4",
+            "url": "https://example.test/unready"
+        }]});
+        let pending = Api::awaiting_publication(&reply, 420).unwrap();
+        assert!(pending.processing && pending.url.is_empty() && pending.raw.is_empty());
+        assert_eq!(pending.id, "accepted-id");
+        assert_eq!(pending.size, 420);
+        let serialized = serde_json::to_value(&pending).unwrap();
+        assert_eq!(serde_json::from_value::<Remote>(serialized).unwrap(), pending);
+        for bad in [
+            json!({}), json!({"processing":[]}), json!({"processing":[{},{}]}),
+            json!({"processing":[{"id":"id","type":"text/plain"}]}),
+            json!({"processing":[{"id":"bad/path","type":"video/mp4"}]}),
+        ] {
+            assert!(Api::awaiting_publication(&bad, 420).is_err());
+        }
+    }
+
     fn clip_remote() -> Remote {
         Remote {
             id: "clip-1".into(),
@@ -882,6 +938,7 @@ mod tests {
             raw: String::new(),
             size: 3,
             pending: false,
+            processing: false,
             video_receipt: Some(format!("v1:clip-1:3:{SOURCE}:4:{STORED}")),
         }
     }
