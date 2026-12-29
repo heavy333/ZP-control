@@ -5,7 +5,8 @@
 # ZP control
 
 [![Latest release](https://img.shields.io/github/v/release/heavy333/ZP-control?label=Release&logo=github)](https://github.com/heavy333/ZP-control/releases/latest)
-[![Windows downloads](https://img.shields.io/github/downloads/heavy333/ZP-control/total?label=Downloads&logo=github)](https://github.com/heavy333/ZP-control/releases)
+[![Setup downloads](https://img.shields.io/github/downloads/heavy333/ZP-control/ZP-control-Setup.exe?displayAssetName=false&label=Setup)](https://github.com/heavy333/ZP-control/releases)
+[![Portable downloads](https://img.shields.io/github/downloads/heavy333/ZP-control/ZP-control-Windows-x64.zip?displayAssetName=false&label=Portable)](https://github.com/heavy333/ZP-control/releases)
 [![Last commit](https://img.shields.io/github/last-commit/heavy333/ZP-control/main?label=Updated&logo=github)](https://github.com/heavy333/ZP-control/commits/main)
 [![MIT license](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE.txt)
 [![Read the wiki](https://img.shields.io/badge/Read-Wiki-7058bf?logo=github)](wiki/Home.md)
@@ -55,6 +56,12 @@ Replays, recordings and exported highlights stay in **On this PC**. Open a clip 
 ### Compatibility
 
 Windows 10 or 11 on x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Capturing game audio separately requires Windows build 20348 or later. Both downloads include FFmpeg and FFprobe. Windows may show an unknown publisher warning. The installed app verifies updates with the project’s signing key. [How updates work](wiki/Getting-started.md#updates).
+
+### Downloads
+
+[![Setup and portable ZIP downloads by release](resources/Downloads.svg)](https://github.com/heavy333/ZP-control/releases)
+
+Each point counts Setup and portable ZIP downloads for that version, including updates and repeat downloads.
 
 ### Help and development
 
