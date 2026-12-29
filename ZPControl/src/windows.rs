@@ -789,6 +789,11 @@ fn web_request(
             "/app.css" => ("text/css", include_bytes!("../../ZPC-ui/app.css")),
             "/limiter.js" => ("text/javascript", include_bytes!("../../ZPC-ui/limiter.js")),
             "/mixer.js" => ("text/javascript", include_bytes!("../../ZPC-ui/mixer.js")),
+            "/sequence.js" => ("text/javascript", include_bytes!("../../ZPC-ui/sequence.js")),
+            "/merge-tray.js" => ("text/javascript", include_bytes!("../../ZPC-ui/merge-tray.js")),
+            "/sequence-editor.js" => ("text/javascript", include_bytes!("../../ZPC-ui/sequence-editor.js")),
+            "/sequence-bridge.js" => ("text/javascript", include_bytes!("../../ZPC-ui/sequence-bridge.js")),
+            "/microphone.js" => ("text/javascript", include_bytes!("../../ZPC-ui/microphone.js")),
             "/app.js" => ("text/javascript", include_bytes!("../../ZPC-ui/app.js")),
             "/plan.js" => ("text/javascript", include_bytes!("../../ZPC-ui/plan.js")),
             "/icons.js" => ("text/javascript", include_bytes!("../../ZPC-ui/icons.js")),
@@ -852,9 +857,23 @@ fn webview(
                 (core.event)("shortcutCapture",json!({"id":id,"active":msg["value"]["active"]==true}));
                 return;
             }
+            // Register and cancel in WebView message order. The worker can
+            // then open the microphone without blocking the UI thread.
+            if op == "cancelMicrophoneTest" {
+                let response = match core.handle(&op, msg["value"].clone()) {
+                    Ok(data) => json!({"id":id,"data":data}),
+                    Err(e) => json!({"id":id,"error":format!("{e:#}")}),
+                };
+                (core.event)("reply", response);
+                return;
+            }
+            let mic = (op == "testMicrophone").then(|| core.reserve_mic_test(&msg["value"]));
             let app=core.clone();
             thread::spawn(move||{
-                let result=app.handle(&op,msg["value"].clone());
+                let result = match mic {
+                    Some(test) => test.and_then(|t| app.run_mic_test(t)),
+                    None => app.handle(&op, msg["value"].clone()),
+                };
                 let response = match result {
                     Ok(data) => json!({"id":id,"data":data}),
                     Err(e) if op=="startReplayShortcut" || op=="replay" => {
@@ -1221,6 +1240,7 @@ pub fn start() -> Result<()> {
                 let close_to_tray = core.data.lock().settings["tray"] == true;
                 let capturing = core.capture.lock().is_some();
                 if close_to_tray || capturing || core.replay_save.is_locked() || !core.workers.lock().is_empty(){
+                    core.cancel_mic_test();
                     deliver(&view,"hidden",&Value::Null);window.set_visible(false);let _=view.set_visible(false);let _=view.set_memory_usage_level(MemoryUsageLevel::Low);
                     if !tray_tip{core.notify("ZP control is still running","Use the tray menu to reopen or quit.");tray_tip=true;}
                 }else{(core.event)("action",json!("quit"))}
@@ -1328,6 +1348,7 @@ pub fn start() -> Result<()> {
                     window.set_title("ZP control · Finishing up…");
                     thread::spawn(move||{
                         for cancel in app.workers.lock().values(){cancel.store(true,Ordering::Relaxed)}
+                        app.cancel_mic_test();
                         app.drop_playback(None);
                         if app.capture.lock().is_some(){
                             if let Err(e)=app.capture_action("stopCapture",&Value::Null){

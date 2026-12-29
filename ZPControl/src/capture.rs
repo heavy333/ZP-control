@@ -53,6 +53,8 @@ pub struct Config {
     pub mic: bool,
     #[serde(default)]
     pub mic_device: String,
+    #[serde(default = "default_mic_volume")]
+    pub mic_volume: u16,
     #[serde(default)]
     pub output_device: String,
     #[serde(default)]
@@ -60,6 +62,9 @@ pub struct Config {
     pub cursor: bool,
     pub encoder: String,
     pub replay: bool,
+}
+fn default_mic_volume() -> u16 {
+    100
 }
 impl Default for Config {
     fn default() -> Self {
@@ -76,6 +81,7 @@ impl Default for Config {
             game_only: false,
             mic: false,
             mic_device: String::new(),
+            mic_volume: 100,
             output_device: String::new(),
             extra_audio: Vec::new(),
             cursor: true,
@@ -355,6 +361,7 @@ pub(crate) fn validate_extra_audio(extras: &[AudioDevice]) -> Result<()> {
 
 fn validate_audio_config(cfg: &Config) -> Result<()> {
     validate_extra_audio(&cfg.extra_audio)?;
+    ensure!(cfg.mic_volume <= 200, "Choose a microphone volume between 0% and 200%.");
     ensure!(audio_labels(cfg).len() <= 8, "Choose at most 8 audio tracks.");
     for name in [&cfg.mic_device, &cfg.output_device] {
         if !name.is_empty() {
@@ -1058,6 +1065,7 @@ impl Capture {
                 rec.config.output_device.clone(),
                 epoch,
                 rec.config.extra_audio.clone(),
+                rec.config.mic_volume,
             )?;
             #[cfg(not(windows))]
             bail!("WASAPI requires Windows.");
@@ -1304,10 +1312,12 @@ impl Core {
     ) -> Result<String> {
         let mut lock = self.capture.lock();
         ensure!(lock.is_none(), "Stop the current capture first.");
+        self.cancel_mic_test();
         validate_auto_config(&cfg, expected)?;
         let expected_mic = cfg.mic.then(|| cfg.mic_device.clone());
         let expected_output = (cfg.system && !cfg.game_only).then(|| cfg.output_device.clone());
         let expected_extra = cfg.extra_audio.clone();
+        let expected_mic_volume = cfg.mic_volume;
         let check = || -> Result<()> {
             ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
             ensure!(validate(), "The game or capture source changed.");
@@ -1334,6 +1344,17 @@ impl Core {
                 );
             }
             let saved = self.data.lock();
+            let actual_mic_volume = match saved.settings["capture"].get("micVolume") {
+                Some(value) => value
+                    .as_u64()
+                    .context("Automatic replay settings changed.")?,
+                None => 100,
+            };
+            ensure!(
+                (0..=200).contains(&actual_mic_volume)
+                    && actual_mic_volume == u64::from(expected_mic_volume),
+                "Automatic replay settings changed."
+            );
             let actual_extra = match saved.settings["capture"].get("extraAudio") {
                 Some(value) => serde_json::from_value::<Vec<AudioDevice>>(value.clone())
                     .context("Automatic replay settings changed.")?,
@@ -1395,6 +1416,7 @@ impl Core {
             "captureState" => return Ok(lock.as_ref().map(Capture::status).unwrap_or_default()),
             "record" => {
                 ensure!(lock.is_none(), "Stop the current capture first.");
+                self.cancel_mic_test();
                 let cfg: Config = serde_json::from_value(v.clone())?;
                 let settings = self.data.lock().settings.clone();
                 #[cfg(windows)]
@@ -1492,6 +1514,16 @@ impl Core {
                 return Ok(result);
             }
             "stopCapture" => {
+                if !v.is_null() {
+                    let started = v.get("started").and_then(Value::as_u64);
+                    let matches = v.get("replayOnly") == Some(&Value::Bool(true))
+                        && lock.as_ref().is_some_and(|cap| {
+                            cap.config.replay && Some(cap.started) == started
+                        });
+                    if !matches {
+                        return Ok(Value::Null);
+                    }
+                }
                 let rec = lock.take().context("No active capture.")?;
                 let save = !rec.config.replay;
                 let game = rec.config.game.clone();
@@ -1618,6 +1650,38 @@ mod tests {
             kind: kind.into(),
             name: name.into(),
         }
+    }
+
+    fn exited_capture(dir: &Path, replay: bool, started: u64, automatic: bool) -> Result<Capture> {
+        fs::create_dir(dir)?;
+        let mut command = Command::new(if cfg!(windows) { "cmd" } else { "true" });
+        if cfg!(windows) {
+            command.args(["/C", "exit 0"]);
+        }
+        let mut child = command.spawn()?;
+        #[cfg(windows)]
+        let job = crate::windows::guard_process(&mut child)?;
+        child.wait()?;
+        Ok(Capture {
+            auto_token: automatic.then(|| "automatic".into()),
+            child,
+            dir: dir.to_path_buf(),
+            config: Config {
+                replay,
+                ..Config::default()
+            },
+            started,
+            clock: Instant::now(),
+            encoder: "test".into(),
+            path: VideoPath::Cpu,
+            buffer: None,
+            #[cfg(windows)]
+            _job: job,
+            stop_audio: Cancel::default(),
+            problem: Arc::new(Mutex::new(String::new())),
+            last_pruned: -1.,
+            bookmarks: Vec::new(),
+        })
     }
 
     #[test]
@@ -2055,6 +2119,147 @@ mod tests {
     }
 
     #[test]
+    fn automatic_replay_rejects_stale_saved_microphone_volume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            Tools::from_dir(Path::new("")),
+            Arc::new(|_, _| {}),
+        )?;
+        let policy = json!({"enabled":true,"mode":"game","games":[],"sound":true,"mic":false});
+        let cfg = Config {
+            source: "hwnd:1".into(),
+            replay: true,
+            game_only: true,
+            ..Config::default()
+        };
+        for (configured, saved) in [
+            (100, json!(0)),
+            (0, Value::Null),
+            (100, json!(201)),
+            (100, json!("100")),
+            (100, json!(-1)),
+        ] {
+            let mut cfg = cfg.clone();
+            cfg.mic_volume = configured;
+            core.data.lock().settings["autoReplay"] = policy.clone();
+            core.data.lock().settings["capture"]["micVolume"] = saved;
+            let error = core
+                .start_auto_replay(cfg, &policy, || true)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Automatic replay settings changed.");
+            assert!(core.capture.lock().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_only_stop_rejects_invalid_or_stale_started_without_stopping() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            Tools::from_dir(Path::new("")),
+            Arc::new(|_, _| {}),
+        )?;
+        app.update_settings(&json!({"notify":false}))?;
+        let request = json!({"replayOnly":true,"started":41});
+        assert_eq!(app.capture_action("stopCapture", &request)?, Value::Null);
+        assert!(app.capture_action("stopCapture", &Value::Null).is_err());
+        assert_eq!(app.capture_action("stopCapture", &json!({}))?, Value::Null);
+        assert_eq!(
+            app.capture_action("stopCapture", &json!({"replayOnly":false}))?,
+            Value::Null
+        );
+        assert_eq!(
+            app.capture_action("stopCapture", &json!({"replayOnly":1}))?,
+            Value::Null
+        );
+        assert_eq!(app.capture_action("stopCapture", &json!(true))?, Value::Null);
+
+        let capture_dir = dir.path().join("capture");
+        *app.capture.lock() = Some(exited_capture(&capture_dir, true, 41, true)?);
+        let ignored = |request: Value| -> Result<()> {
+            assert_eq!(app.capture_action("stopCapture", &request)?, Value::Null);
+            let lock = app.capture.lock();
+            let cap = lock.as_ref().unwrap();
+            assert!(cap.config.replay);
+            assert_eq!(cap.started, 41);
+            assert_eq!(cap.auto_token.as_deref(), Some("automatic"));
+            assert!(capture_dir.exists());
+            Ok(())
+        };
+        ignored(json!({}))?;
+        ignored(json!(true))?;
+        ignored(json!({"replayOnly":false,"started":41}))?;
+        ignored(json!({"replayOnly":1,"started":41}))?;
+        ignored(json!({"replayOnly":true}))?;
+        ignored(json!({"replayOnly":true,"started":null}))?;
+        ignored(json!({"replayOnly":true,"started":"41"}))?;
+        ignored(json!({"replayOnly":true,"started":41.0}))?;
+        ignored(json!({"replayOnly":true,"started":-1}))?;
+        ignored(json!({"replayOnly":true,"started":40}))?;
+        ignored(json!({"replayOnly":true,"started":42}))?;
+
+        let status = app.capture_action("captureState", &Value::Null)?;
+        assert_eq!(status["started"], json!(41));
+        assert_eq!(app.auto_replay_token().as_deref(), Some("automatic"));
+        let exact = json!({
+            "replayOnly":true,
+            "started":status["started"].as_u64().unwrap()
+        });
+        assert_eq!(app.capture_action("stopCapture", &exact)?, Value::Null);
+        assert!(app.capture.lock().is_none());
+        assert_eq!(app.auto_replay_token(), None);
+        assert!(!capture_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_only_stop_spares_full_recording_and_null_stop_is_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Core::new(
+            dir.path().join("data"),
+            dir.path().join("videos"),
+            Tools::from_dir(Path::new("")),
+            Arc::new(|_, _| {}),
+        )?;
+        app.update_settings(&json!({"notify":false}))?;
+        let recording_dir = dir.path().join("recording");
+        *app.capture.lock() = Some(exited_capture(&recording_dir, false, 41, false)?);
+        assert_eq!(
+            app.capture_action("stopCapture", &json!({"replayOnly":true,"started":41}))?,
+            Value::Null
+        );
+        let lock = app.capture.lock();
+        let cap = lock.as_ref().unwrap();
+        assert!(!cap.config.replay);
+        assert_eq!(cap.started, 41);
+        assert!(recording_dir.exists());
+        drop(lock);
+
+        let manual_dir = dir.path().join("manual");
+        *app.capture.lock() = Some(exited_capture(&manual_dir, true, 42, false)?);
+        assert_eq!(
+            app.capture_action("stopCapture", &json!({"replayOnly":true,"started":42}))?,
+            Value::Null
+        );
+        assert!(app.capture.lock().is_none());
+        assert!(!manual_dir.exists());
+
+        let legacy_dir = dir.path().join("legacy");
+        *app.capture.lock() = Some(exited_capture(&legacy_dir, true, 43, false)?);
+        assert_eq!(
+            app.capture_action("stopCapture", &Value::Null)?,
+            Value::Null
+        );
+        assert!(app.capture.lock().is_none());
+        assert!(!legacy_dir.exists());
+        Ok(())
+    }
+
+    #[test]
     fn automatic_replay_rejects_broader_sources_and_audio() -> Result<()> {
         let mut policy = json!({"enabled":true,"mode":"game","games":[],"sound":true,"mic":false});
         let mut cfg = Config {
@@ -2078,6 +2283,24 @@ mod tests {
         validate_auto_config(&cfg, &policy)?;
         policy["enabled"] = json!(false);
         assert!(validate_auto_config(&cfg, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mic_volume_defaults_validates_and_round_trips() -> Result<()> {
+        let defaults: Config = serde_json::from_value(json!({}))?;
+        assert_eq!(defaults.mic_volume, 100);
+        for volume in [0_u16, 100, 200] {
+            let cfg: Config = serde_json::from_value(json!({"micVolume": volume}))?;
+            assert_eq!(cfg.mic_volume, volume);
+            validate_audio_config(&cfg)?;
+            let value = serde_json::to_value(&cfg)?;
+            assert_eq!(value["micVolume"], json!(volume));
+            let roundtrip: Config = serde_json::from_value(value)?;
+            assert_eq!(roundtrip.mic_volume, volume);
+        }
+        let invalid: Config = serde_json::from_value(json!({"micVolume": 201}))?;
+        assert!(validate_audio_config(&invalid).is_err());
         Ok(())
     }
 

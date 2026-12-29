@@ -11,6 +11,8 @@ mod diagnostics;
 mod jobs;
 mod media;
 mod replay;
+#[cfg(test)]
+mod sequence_tests;
 #[cfg(all(windows, feature = "installed"))]
 mod updates;
 #[cfg(windows)]

@@ -314,6 +314,7 @@ async function start() {
   };
   let captureRequests = null, replayErrorShown = null, replayStarts = null, deletePlan;
   const deleteRequests = [];
+  let micTest, canceledMic;
   await client.exposeFunction("relay", async (msg) => {
     const a = JSON.parse(msg);
     if (a.op === "startReplayShortcut" && replayStarts) {
@@ -327,6 +328,18 @@ async function start() {
     if (a.op === "startReplayShortcut" && replayErrorShown !== null)
       return {id:a.id, error:"The game window changed. Try again or choose a source in Capture.",
         replayError:"Replay didn't start", notified: replayErrorShown};
+    // Never open a real microphone in this test. Simulate a slow device so
+    // we can exercise a stale reply after the user has switched inputs.
+    if (a.op === "testMicrophone") {
+      return new Promise(resolve => {
+        micTest = { ...a.value, finish: () => resolve({ id: a.id, error: "Canceled test" }) };
+      });
+    }
+    if (a.op === "cancelMicrophoneTest") {
+      canceledMic = a.value.key;
+      micTest.finish();
+      return { id: a.id, data: null };
+    }
     if (a.op === "sources") return { id: a.id, data: [
       { id: "hwnd:1", name: "Synthetic Game", width: 1280, height: 720, kind: "Window" },
       { id: "hmonitor:2", name: "Display 2", width: 1920, height: 1080, kind: "Display" },
@@ -1090,6 +1103,25 @@ async function start() {
   }
   assert.match(await $("button#addAutoGame").textContent(), /add/i);
   await snap("capture");
+  await $('#micDevice option[value="USB Mic"]').waitFor({ state: "attached" });
+  assert.equal(await $("#micVolume").inputValue(), "100");
+  assert.equal(micTest, undefined);
+  await $("#micDevice").selectOption("USB Mic");
+  await $("#micVolume").press("End");
+  assert.equal(await page.evaluate(() => captureForm().micVolume), 200);
+  await $("#micTest").click();
+  assert.equal(micTest.device, "USB Mic");
+  await page.evaluate(key => window.receiveZipline("micLevel", { key, peak: 0.75 }), micTest.key);
+  assert(await $("#micClip").isVisible());
+  await $("#micVolume").press("Home");
+  assert.equal(await page.evaluate(() => captureForm().micVolume), 0);
+  assert(await $("#micClip").isHidden());
+  await $("#micReset").click();
+  assert.equal(await $("#micVolume").inputValue(), "100");
+  await $("#micDevice").selectOption("");
+  assert.equal(canceledMic, micTest.key);
+  assert(await $("#micPlay").isHidden());
+  assert.equal(await $("#micStatus").innerText(), "");
   // All manual entry points leave the game/display decision to Windows.
   const startReplay = $('#page [data-act="startReplay"]');
   assert.match(await $(".captureAction").first().innerText(), /active display.*notifications/);
@@ -1465,6 +1497,43 @@ async function start() {
     await checkEditorControls();
     assert.equal(await $("#target").count(), 0);
   };
+  // Reset, Undo and Redo must cross the single-clip / sequence boundary.
+  {
+    const checkPieces = async (count) => {
+      await page.waitForFunction((expected) =>
+        document.querySelectorAll(".sequencePiece[data-piece]").length === expected, count);
+      assert.equal(await $(".sequencePiece[data-piece]").count(), count);
+    };
+    await openSource();
+    await page.evaluate(() => { document.querySelector("#viewer").currentTime = 4; });
+    await page.waitForFunction(() => {
+      const viewer = document.querySelector("#viewer");
+      return viewer && !viewer.seeking && viewer.readyState >= 2 &&
+        Math.abs(viewer.currentTime - 4) < 0.25;
+    });
+    await $("#splitSegment").click();
+    await $("#sequencePanel").waitFor({ state: "visible" });
+    await checkPieces(2);
+    await $("#removeSegment").click();
+    await checkPieces(1);
+    await $("#undoEdit").click();
+    await checkPieces(2);
+    await $("#mergeClips").click();
+    await $("#mergeTray").waitFor({ state: "visible" });
+    const insertBefore = $('.mergeCard[data-clip-id] [data-insert="before"]').first();
+    await insertBefore.waitFor({ state: "visible" });
+    await insertBefore.click();
+    await checkPieces(3);
+    await page.waitForFunction(() => !document.querySelector("#mergeClips").disabled);
+    await button("resetTrim", "#modal").click();
+    await checkPieces(0);
+    await $("#undoEdit").click();
+    await checkPieces(3);
+    await $("#redoEdit").click();
+    await checkPieces(0);
+    await button("close", "#modal").click();
+    await $("#modal").waitFor({ state: "hidden" });
+  }
   await openSource();
   assert.match(await $("#shareNote").innerText(), /full clip.*all audio tracks/i);
   assert.match(await $("#shareNote").getAttribute("title"), /microphone/i);
@@ -1874,6 +1943,21 @@ async function start() {
     recording.id,
   );
   const recordingPoster = $('.card[data-file="' + recording.id + '"] button.poster');
+  await recordingPoster.click();
+  await $("#highlightToggle").waitFor();
+  await $("#viewer").evaluate(video => { video.currentTime = 4; });
+  await page.waitForFunction(() => Math.abs(document.querySelector("#viewer").currentTime - 4) < 0.25);
+  await $("#splitSegment").click();
+  await page.waitForFunction(() => document.querySelectorAll(".sequencePiece").length === 2);
+  const draft = await page.evaluate(() => JSON.stringify(edit.sequenceState.parts));
+  await button("account", "#modal").click();
+  await $("#editor-token").fill("never-echo");
+  await page.keyboard.press("Escape");
+  await $("#editorAccount").waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => JSON.stringify(edit.sequenceState.parts)), draft);
+  assert.equal(await page.evaluate(() => S.user), null);
+  await button("close", "#modal").click();
+  await $("#modal").waitFor({ state: "hidden" });
   await recordingPoster.click();
   await $("#highlightToggle").click();
   await $('[data-highlight-check="1"]').uncheck();

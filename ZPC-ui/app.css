@@ -2214,6 +2214,28 @@ dialog.wide {
 dialog.normal {
   width: min(825px, 93vw);
 }
+dialog.normal:has(.mediaView > :is(img, video)) {
+  --media-dialog-w: min(calc(100vw - 144px), calc((94vh - 154px) * 16 / 9));
+  width: clamp(280px, var(--media-dialog-w), calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: 94vh;
+  overflow: hidden;
+}
+dialog.normal:has(.mediaView > :is(img, video))[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.normal:has(.mediaView > :is(img, video)) .mediaView {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+dialog.normal:has(.mediaView > :is(img, video)) .mediaView > :is(img, video) {
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  max-height: min(calc(94vh - 154px), calc(var(--media-dialog-w) * 9 / 16));
+  object-fit: contain;
+}
 dialog::backdrop {
   background: rgba(0, 0, 17, 0.78);
 }
@@ -2440,7 +2462,6 @@ label.deleteLocation:has(input:focus-visible) {
   width: 80%;
 }
 .viewer-surface > .viewer-nav {
-  --viewer-edge: 12px;
   position: absolute;
   inset-block: 0;
   margin-block: auto;
@@ -2455,10 +2476,10 @@ label.deleteLocation:has(input:focus-visible) {
   box-shadow: 0 2px 10px rgb(0 0 17 / 35%);
 }
 .viewer-prev {
-  left: var(--viewer-edge);
+  left: var(--viewer-edge, 12px);
 }
 .viewer-next {
-  right: var(--viewer-edge);
+  right: var(--viewer-edge, 12px);
 }
 .viewer-nav svg {
   width: 24px;
@@ -2483,13 +2504,10 @@ label.deleteLocation:has(input:focus-visible) {
   border-color: var(--line);
   box-shadow: none;
 }
-/* Center in each backdrop gutter once the dialog leaves 60px per side.
-   In tighter windows the buttons scroll with the media, clear of the timeline. */
-@media (min-width: 945px) {
-  dialog.normal .viewer-nav {
-    position: fixed;
-    --viewer-edge: min(48px, (100vw - 825px) / 4 - 22px);
-  }
+/* Keep Library arrows in the backdrop gutters, clear of media and footer. */
+dialog.normal:has(.mediaView > :is(img, video)) .viewer-nav {
+  position: fixed;
+  --viewer-edge: max(12px, calc((100vw - var(--media-dialog-w)) / 2 - 60px));
 }
 @media (min-width: 1280px) {
   dialog.wide .viewer-nav {
@@ -5196,6 +5214,71 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
   border-radius: 6px;
   background: color-mix(in srgb, var(--bg) 45%, var(--panel));
 }
+#micPanel {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 8px 0 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--sub);
+}
+.micRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.micRow label {
+  margin: 0;
+}
+#micVolumeValue, #micReading {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+#micVolumeValue {
+  color: var(--txt);
+  font-weight: 600;
+}
+#micVolume {
+  height: 16px;
+  margin: 0;
+  border: none;
+  background: transparent;
+}
+.micRow button {
+  min-height: 28px;
+  padding: 3px 8px;
+}
+#micReset {
+  min-height: 24px;
+  padding: 0 2px;
+}
+#micMeter {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--line2);
+}
+#micMeterFill {
+  height: 100%;
+  background: var(--light);
+}
+#micMeter.clipping #micMeterFill {
+  background: var(--red);
+}
+#micClip {
+  color: var(--red);
+  font-weight: 600;
+}
+#micStatus {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+#micStatus:empty {
+  display: none;
+}
 .audioGroupHead {
   display: flex;
   flex-wrap: wrap;
@@ -5544,5 +5627,502 @@ button.trackMute:focus-visible {
   .trackMute[aria-pressed="true"] {
     border-color: Highlight;
     color: Highlight;
+  }
+}
+
+/* Sequence and merge controls share compact sizing before and during use. */
+#modal .trimmer #splitSegment,
+#modal .trimmer #mergeClips {
+  height: 24px;
+  min-height: 24px;
+  padding: 3px 8px;
+  border-color: var(--line2);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--sub);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#modal .trimmer #splitSegment:enabled:hover,
+#modal .trimmer #mergeClips:enabled:hover {
+  border-color: var(--light);
+  background: var(--raise);
+  color: var(--txt);
+}
+#modal .trimmer #splitSegment[aria-pressed="true"],
+#modal .trimmer #mergeClips[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--tint);
+  color: var(--txt);
+}
+#modal .trimmer #splitSegment:focus-visible,
+#modal .trimmer #mergeClips:focus-visible {
+  outline: 2px solid var(--light);
+  outline-offset: 2px;
+}
+
+#modal.hasSequence .editStage,
+#modal.mergeOpen .editStage {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+#modal.mergeOpen .editStage {
+  gap: 4px;
+}
+#modal:is(.hasSequence, .mergeOpen) .editStage .player,
+#modal:is(.hasSequence, .mergeOpen) .editStage #player {
+  flex: 1 1 0;
+  width: 100%;
+  height: auto;
+  min-height: clamp(140px, 24vh, 260px);
+  max-height: none;
+  aspect-ratio: auto;
+}
+#modal.mergeOpen .editStage .player,
+#modal.mergeOpen .editStage #player {
+  min-height: clamp(110px, 18vh, 200px);
+}
+#modal:is(.hasSequence, .mergeOpen) .modalFoot {
+  flex-shrink: 0;
+}
+#modal:is(.hasSequence, .mergeOpen) :is(.viewer-prev, .viewer-next) {
+  display: none;
+}
+#modal:is(.hasSequence, .mergeOpen) #sequencePanel:not([hidden]) {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--txt);
+}
+#modal:is(.hasSequence, .mergeOpen) #sequenceTools:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+#modal:is(.hasSequence, .mergeOpen) #sequenceTools button {
+  min-height: 26px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+#modal:is(.hasSequence, .mergeOpen) #sequenceTrack:not([hidden]) {
+  display: flex;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece] {
+  position: relative;
+  display: grid;
+  flex: 0 0 173px;
+  grid-template-columns: 46px minmax(0, 1fr);
+  grid-template-rows: 16px 16px;
+  gap: 0 6px;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  height: 44px;
+  padding: 5px 7px;
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  background: var(--raise);
+  color: var(--txt);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+#modal .sequencePiece > img {
+  width: 46px;
+  height: 30px;
+  object-fit: cover;
+  border-radius: 3px;
+  grid-area: 1 / 1 / 3 / 2;
+}
+#modal .sequencePiece span,
+#modal .sequencePiece > small {
+  grid-column: 2;
+  font-weight: 600;
+  white-space: nowrap;
+}
+#modal .sequencePiece > span::before {
+  content: "Clip ";
+}
+#modal .sequencePiece > small {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--sub);
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece]:is(.active, [aria-current="true"]) {
+  border-color: var(--light);
+  background: var(--tint);
+  color: var(--txt);
+  box-shadow: inset 0 -2px 0 var(--light);
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece]:focus-visible {
+  outline: 2px solid var(--light);
+  outline-offset: 2px;
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropBefore,
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropAfter {
+  border-color: var(--accent);
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece].dropBefore {
+  box-shadow: inset 3px 0 0 #72b6ff;
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece].dropAfter {
+  box-shadow: inset -3px 0 0 #72b6ff;
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece].active.dropBefore,
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece][aria-current="true"].dropBefore {
+  box-shadow: inset 3px 0 0 #72b6ff, inset 0 -2px 0 var(--light);
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece].active.dropAfter,
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece][aria-current="true"].dropAfter {
+  box-shadow: inset -3px 0 0 #72b6ff, inset 0 -2px 0 var(--light);
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropBefore::before,
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropAfter::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  border: 1px solid #72b6ff;
+  border-radius: 2px;
+  background: #72b6ff;
+  box-shadow: 0 0 0 1px #72b6ff;
+  pointer-events: none;
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropBefore::before {
+  left: 0;
+}
+#modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropAfter::after {
+  right: 0;
+}
+
+#mergeTray {
+  min-width: 0;
+  margin-top: 2px;
+  padding: 7px;
+  border: 1px solid var(--line2);
+  border-top-width: 2px;
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--txt);
+  box-shadow: 0 -5px 14px rgb(0 0 0 / 20%);
+}
+#modal.hasSequence #mergeTray:not([hidden]),
+#modal.mergeOpen #mergeTray:not([hidden]) {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 5px;
+}
+#mergeTray [hidden] {
+  display: none !important;
+}
+#mergeTray .mergeControls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+#mergeTray .mergeControls button {
+  height: 26px;
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+}
+#mergeTray .mergeControls .segment {
+  gap: 1px;
+  padding: 1px;
+}
+#mergeTray .mergeControls .segment button {
+  height: 24px;
+  min-height: 24px;
+}
+#mergeTray .mergeControls :is(button, [role="tab"]):is(.on, .active, [aria-pressed="true"], [aria-selected="true"]) {
+  border-color: var(--accent);
+  background: var(--tint);
+  color: var(--txt);
+}
+#mergeTray .mergeSearch {
+  flex: 1 1 120px;
+  width: auto;
+  min-width: 80px;
+  max-width: 260px;
+  height: 28px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-color: var(--line2);
+  border-radius: 5px;
+  background: var(--panel);
+  font-size: 12px;
+}
+#mergeTray .mergePagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-top: 0;
+  white-space: nowrap;
+}
+#mergeTray .mergePage {
+  color: var(--sub);
+  font-size: 11px;
+}
+#mergeTray .mergeStatus {
+  min-height: 15px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+#mergeTray .mergeStatus:not([hidden]):empty {
+  display: none;
+}
+#mergeTray .mergeStatus.error,
+#mergeTray .mergeStatus[data-status="error"] {
+  color: var(--red);
+}
+#mergeTray .mergeList {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 7px;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  padding: 2px 2px 5px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+}
+#mergeTray .mergeCard[data-clip-id] {
+  position: relative;
+  display: grid;
+  flex: 0 0 clamp(240px, 40%, 360px);
+  grid-template-columns: 92px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  gap: 6px 8px;
+  align-self: start;
+  min-width: 0;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--txt);
+  cursor: grab;
+  touch-action: none;
+  scroll-snap-align: start;
+  user-select: none;
+}
+#mergeTray .mergeCard[data-clip-id]:active {
+  cursor: grabbing;
+}
+#mergeTray .mergeCard[data-clip-id].mergeDragging {
+  opacity: 0.55;
+}
+#mergeTray .mergeThumb {
+  position: relative;
+  display: grid;
+  grid-column: 1;
+  grid-row: 1;
+  place-items: center;
+  width: 92px;
+  height: 52px;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--raise);
+  color: var(--muted);
+  pointer-events: none;
+}
+#mergeTray .mergeThumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+#mergeTray .mergeThumbEmpty {
+  max-width: 100%;
+  padding: 5px;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#mergeTray .mergeCardBody {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  pointer-events: none;
+}
+#mergeTray .mergeCardTitle {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--txt);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+#mergeTray .mergeCardMeta {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#mergeTray .mergeActions {
+  display: flex;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  gap: 6px;
+  margin-top: 2px;
+}
+#mergeTray .mergeActions button {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 5px;
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  background: var(--raise);
+  color: var(--sub);
+  font-size: 10px;
+  touch-action: manipulation;
+}
+#mergeTray .mergeActions button:enabled:hover {
+  border-color: var(--accent);
+  background: var(--tint);
+  color: var(--txt);
+}
+#mergeTray .mergeActions button:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--light);
+  outline-offset: 2px;
+}
+
+@media (max-height: 740px) {
+  #modal.mergeOpen .editStage {
+    padding-block: 5px;
+    gap: 3px;
+  }
+  #modal.mergeOpen .editMeta:has(#playbackStatus:empty) {
+    display: none;
+  }
+  #modal.mergeOpen #sequencePanel:not([hidden]),
+  #modal.mergeOpen #mergeTray:not([hidden]) {
+    padding-block: 4px;
+    gap: 3px;
+  }
+  #modal.mergeOpen #mergeTray .mergeCard[data-clip-id] {
+    grid-template-columns: 58px 1fr;
+    padding-block: 4px;
+    gap: 3px 6px;
+  }
+  #mergeTray .mergeThumb {
+    height: 34px;
+    width: 58px;
+  }
+  #modal.mergeOpen #mergeTray .mergeActions {
+    margin: 0;
+  }
+  #modal.mergeOpen #mergeTray .mergeList {
+    padding-bottom: 1px;
+  }
+}
+
+.mergeGhost {
+  position: fixed;
+  z-index: 2147483647;
+  width: max-content;
+  max-width: min(220px, calc(100vw - 16px));
+  padding: 6px 9px;
+  overflow: hidden;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--raise);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 45%);
+  color: var(--txt);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #modal:is(.hasSequence, .mergeOpen) :is(#sequenceTrack, .mergeList):not([hidden]) {
+    scroll-behavior: auto;
+    scroll-snap-type: none;
+  }
+  #modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece],
+  #modal:is(.hasSequence, .mergeOpen) .mergeCard[data-clip-id],
+  .mergeGhost {
+    transition: none !important;
+  }
+}
+@media (forced-colors: active) {
+  #modal .trimmer :is(#splitSegment, #mergeClips)[aria-pressed="true"],
+  #modal:is(.hasSequence, .mergeOpen) .mergeControls :is(button, [role="tab"]):is(.on, .active, [aria-pressed="true"], [aria-selected="true"]) {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+  #modal:is(.hasSequence, .mergeOpen) .sequencePiece[data-piece]:is(.active, [aria-current="true"], :focus-visible),
+  #modal:is(.hasSequence, .mergeOpen) .mergeCard[data-clip-id] [data-insert]:focus-visible {
+    outline-color: Highlight;
+  }
+  #modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropBefore::before,
+  #modal:is(.hasSequence, .mergeOpen) .sequencePiece.dropAfter::after {
+    border-color: Highlight;
+    background: Highlight;
+    box-shadow: none;
+    forced-color-adjust: none;
+  }
+  .mergeGhost {
+    border-color: Highlight;
+    background: Canvas;
+    color: CanvasText;
+    opacity: 1;
   }
 }

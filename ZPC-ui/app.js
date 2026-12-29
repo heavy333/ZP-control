@@ -674,25 +674,61 @@ function closeRecordingConfirm(restoreFocus = false) {
   if (restoreFocus && edit === request.ctx && $("#modal").open)
     $('#modal [data-act="shareEdit"]')?.focus({ preventScroll: true });
 }
-function releaseViewer() {
-  closeRecordingConfirm();
-  edit?.mixer?.close();
-  viewerSession = null;
-  if (cloudEditRequest) cloudEditRequest.cancelled = true;
-  cloudEditRequest = null;
-  const keys = new Set(cloudEditKeys);
-  if (edit?.cloudEditKey) keys.add(edit.cloudEditKey);
-  cloudEditKeys.clear();
-  for (const key of keys) closeCloudEdit(key);
+function restorableSequenceSnapshot(ctx, state) {
+  if (!state?.origin) return state;
+  const id = state.origin.id || ctx.f?.id,
+    source = ctx.sequenceSources?.get?.(id),
+    f = state.origin.f || source?.f || source?.file || (ctx.f?.id === id ? ctx.f : null),
+    info = state.origin.info || source?.info || (ctx.f?.id === id ? ctx.info : null);
+  if (!f || !info) return state;
+  return {
+    ...state,
+    origin: {
+      ...state.origin,
+      id: id || f.id,
+      f,
+      info,
+      settings: state.settings ?? state.origin.settings,
+    },
+  };
+}
+function releaseSequenceSource(ctx, preserveSequence = false) {
+  if (!ctx) return;
+  if (preserveSequence) {
+    window.ZipSequenceEditor?.unmount?.(ctx, true);
+  } else {
+    window.ZipSequenceEditor?.stop?.(ctx);
+  }
+  ctx.mixer?.close();
+  ctx.mixer = null;
+  ctx.disposeSplit?.();
+  ctx.disposeWaves?.();
+  ctx.disposeStrip?.();
+  ctx.disposeSplit = ctx.disposeWaves = ctx.disposeStrip = null;
+  ctx.strip = null;
+  ctx.trimPlay = false;
   for (const media of $$("#modal video, #modal audio")) {
     media.pause();
     media.removeAttribute("src");
     media.load();
   }
-  edit?.disposeSplit?.();
-  edit?.disposeWaves?.();
-  edit?.disposeStrip?.();
-  if (edit?.playbackKey) call("dropPlayback", edit.playbackKey).catch(() => {});
+  if (ctx.playbackKey) {
+    call("dropPlayback", ctx.playbackKey).catch(() => {});
+    ctx.playbackKey = null;
+  }
+}
+function releaseViewer() {
+  closeRecordingConfirm();
+  const ctx = edit;
+  window.ZipSequenceEditor?.destroy?.(ctx);
+  releaseSequenceSource(ctx);
+  viewerSession = null;
+  if (cloudEditRequest) cloudEditRequest.cancelled = true;
+  cloudEditRequest = null;
+  const keys = new Set(cloudEditKeys);
+  if (ctx?.cloudEditKey) keys.add(ctx.cloudEditKey);
+  cloudEditKeys.clear();
+  for (const key of keys) closeCloudEdit(key);
   edit = null;
 }
 function closeModal() {
@@ -1659,6 +1695,7 @@ function navigate(id, preserveCaptureDraft = true) {
   if (!labels[id]) return;
   const remoteFav = id === "favorites" && connected();
   if (preserveCaptureDraft && tab === "capture" && $("#source")) rememberCaptureForm();
+  if (tab === "capture" && id !== "capture") window.ZipMic.dispose();
   if (id !== "settings" && id !== "library") restore = null;
   closeModal();
   popupHide();
@@ -1777,7 +1814,8 @@ function editorSettings() {
   return values;
 }
 function unsavedEdits() {
-  if (!edit?.info) return false;
+  if (window.ZipSequenceEditor?.dirty?.(edit)) return true;
+  if (!edit?.info || edit.sequenceState) return !!edit?.sequenceState;
   const draft = edit.highlights;
   const single = edit.batch ? draft.single : {
     start: $("#trimIn").valueAsNumber, end: $("#trimOut").valueAsNumber,
@@ -1792,15 +1830,21 @@ function unsavedEdits() {
 const HISTORY_LIMIT = 50;
 const historyMode = (ctx) => (ctx.batch ? "batch" : "single");
 function historySnapshot(ctx) {
-  const settings = editorSettings(),
-    displayed = { start: $("#trimIn").value, end: $("#trimOut").value };
+  window.ZipSequenceEditor?.sync?.(ctx, true);
+  const settings = editorSettings();
   if (ctx.batch)
     return {
       settings,
-      displayed,
+      displayed: { start: $("#trimIn").value, end: $("#trimOut").value },
       cuts: (ctx.highlights?.cuts || []).map(({ start, end, keep }) => ({ start, end, keep })),
     };
-  return { settings, start: $("#trimIn").value, end: $("#trimOut").value };
+  // A single clip can restore its controls without seeking or rebuilding the live mixer.
+  if (ctx.sequenceState || ctx.sequenceMode)
+    return restorableSequenceSnapshot(ctx, window.ZipSequenceEditor.snapshot(ctx));
+  return {
+    settings, start: $("#trimIn").value, end: $("#trimOut").value,
+    origin: ctx.sequenceHost?.origin(),
+  };
 }
 function historyBucket(ctx) {
   return ctx.history[historyMode(ctx)];
@@ -1815,6 +1859,7 @@ function updateHistoryButtons(ctx = edit) {
   if (redo) redo.disabled = busy || !bucket.future.length;
 }
 function initHistory(ctx) {
+  ctx.initialSequence = window.ZipSequenceEditor?.snapshot?.(ctx) ?? null;
   ctx.history = {
     single: { past: [], future: [], current: null },
     batch: { past: [], future: [], current: null },
@@ -1833,6 +1878,7 @@ function historyTransaction(ctx) {
   const h = ctx?.history;
   if (!h || ctx.busy || ctx.queueBusy || h.compound) return null;
   if (h.pending) endHistoryPending(ctx);
+  window.ZipSequenceEditor?.sync?.(ctx, true);
   const mode = historyMode(ctx), bucket = h[mode];
   return { ctx, mode, before: bucket.current || historySnapshot(ctx) };
 }
@@ -1850,6 +1896,57 @@ function commitHistory(transaction) {
   if (bucket.past.length > HISTORY_LIMIT) bucket.past.shift();
   bucket.future.length = 0;
   updateHistoryButtons(ctx);
+}
+async function resetSequence() {
+  const ctx = edit;
+  if (!ctx || ctx.busy || ctx.queueBusy || !ctx.history || ctx.batch) return;
+  settleHistory(ctx);
+  const bucket = ctx.history.single,
+    before = historySnapshot(ctx),
+    source = ctx.sequenceSources?.get(ctx.rootId);
+  bucket.current = before;
+  const initial = ctx.initialOrigin || source?.origin || ctx.initialSequence?.origin,
+    origin = initial ? { ...initial } : {};
+  origin.f ||= source?.f || source?.file;
+  origin.info ||= source?.info;
+  if (!origin.id || !origin.f || !origin.info) throw Error("Sequence root clip is unavailable.");
+  origin.start = 0;
+  origin.end = origin.info.duration;
+  origin.audio = (origin.info.audio || []).map((track) => track.index);
+  origin.volumes = Object.fromEntries(origin.audio.map((id) => [String(id), 100]));
+  origin.settings = ctx.initialSettings;
+  origin.cloudKey ||= ctx.cloudEditKey || "";
+  origin.cloudId ||= origin.f.cloud ? origin.f.id : "";
+  origin.account ||= origin.f.cloud ? cloudAccount() : "";
+  const after = { sequence: null, settings: origin.settings, origin };
+  ctx.busy = true;
+  estimate();
+  try {
+    await restoreHistory(ctx, after);
+    if (edit !== ctx) return;
+    bucket.past.push(before);
+    if (bucket.past.length > HISTORY_LIMIT) bucket.past.shift();
+    bucket.future.length = 0;
+    bucket.current = historySnapshot(ctx);
+    window.ZipSequenceEditor?.refresh?.(ctx);
+    estimate();
+    updateHistoryButtons(ctx);
+  } catch (error) {
+    if (edit === ctx) {
+      try {
+        await restoreHistory(ctx, before);
+      } catch (restoreError) {
+        throw new AggregateError([error, restoreError], error.message);
+      }
+    }
+    throw error;
+  } finally {
+    if (edit === ctx) {
+      ctx.busy = false;
+      estimate();
+      updateHistoryButtons(ctx);
+    }
+  }
 }
 function beginHistoryPending(ctx, key) {
   const h = ctx?.history;
@@ -1902,7 +1999,25 @@ function applyHistorySettings(settings) {
     if (el) el[el.type === "checkbox" ? "checked" : "value"] = value;
   }
 }
-function restoreHistory(ctx, state) {
+async function restoreHistory(ctx, state) {
+  if (state.sequence === undefined) {
+    if (!ctx.sequenceState && !ctx.sequenceMode) return restoreSingleHistory(ctx, state);
+    // Redo of Reset crosses from a sequence back to its original source.
+    state = restorableSequenceSnapshot(ctx, { ...state, sequence: null });
+  }
+  const restored = await window.ZipSequenceEditor.restore(ctx, state);
+  if (restored !== true || edit !== ctx) throw Error("Couldn’t restore that edit state.");
+  if (state.sequence == null) {
+    if (ctx.sequenceState || ctx.sequenceMode || (ctx.f?.id || ctx.activeId) !== state.origin?.id)
+      throw Error("Couldn’t restore the root clip.");
+    return;
+  }
+  const selected = window.ZipSequenceEditor.selectedPart?.(ctx);
+  if (!ctx.sequenceState || !ctx.sequenceMode || !selected ||
+      selected.id !== (ctx.f?.id || ctx.activeId))
+    throw Error("Couldn’t restore that sequence state.");
+}
+function restoreSingleHistory(ctx, state) {
   applyHistorySettings(state.settings);
   if (ctx.batch) {
     state.cuts.forEach((cut, i) => {
@@ -1926,10 +2041,10 @@ function restoreHistory(ctx, state) {
   syncTrackLevels();
   estimate();
 }
-function moveHistory(ctx, direction) {
+async function moveHistory(ctx, direction) {
   if (edit !== ctx || !ctx?.history || ctx.busy || ctx.queueBusy) return;
   settleHistory(ctx);
-  const bucket = historyBucket(ctx),
+  const fromMode = historyMode(ctx), bucket = ctx.history[fromMode],
     source = direction < 0 ? bucket.past : bucket.future;
   if (!source.length) return;
   const state = source.pop(), current = bucket.current || historySnapshot(ctx);
@@ -1941,8 +2056,16 @@ function moveHistory(ctx, direction) {
     if (bucket.past.length > HISTORY_LIMIT) bucket.past.shift();
   }
   bucket.current = state;
-  restoreHistory(ctx, state);
-  bucket.current = historySnapshot(ctx);
+  try {
+    await restoreHistory(ctx, state);
+    bucket.current = historySnapshot(ctx);
+  } catch (error) {
+    bucket.current = current;
+    source.push(state);
+    if (direction < 0) bucket.future.pop();
+    else bucket.past.pop();
+    throw error;
+  }
   updateHistoryButtons(ctx);
 }
 function historyShortcut(e) {
@@ -1967,7 +2090,7 @@ function historyShortcut(e) {
   )
     return false;
   e.preventDefault();
-  if (!edit.busy && !edit.queueBusy) moveHistory(edit, key === "z" && !e.shiftKey ? -1 : 1);
+  if (!edit.busy && !edit.queueBusy) go(() => moveHistory(edit, key === "z" && !e.shiftKey ? -1 : 1));
   return true;
 }
 async function moveViewer(step) {
@@ -2254,33 +2377,63 @@ function bindEditorSplit(context) {
   context.disposeSplit = () => observer.disconnect();
 }
 
-async function editor(f, compress, cloudKey = "") {
-  const context = { f, local: true, compress, profile: null, index: 0, cloudEditKey: cloudKey };
-  edit = context;
-  modal("editor", titlebar(displayTitle(f.name), f.temporary ? "Temporary local working copy" : "Reading media…", "film") + spinner(), "wide");
-  go(getEncoders);
-  let info;
-  try {
-    info = await call("probe", f.id);
-    if (!info.duration) throw Error("Duration unavailable.");
-  } catch (e) {
-    if (edit !== context) return;
-    const cta = f.temporary
-      ? btn("close", "Close", "", "secondary")
-      : S.user
-        ? btn("upload", "Upload original", "cloud-upload", "primary", f.id)
-        : btn("account", "Connect Zipline", "cloud", "primary");
-    modal(
-      "editor",
-      titlebar(displayTitle(f.name), f.temporary ? "Temporary local working copy · " + size(f.size) : size(f.size), "film") +
-        `<div class="mediaView viewer-surface">${empty("circle-alert", "Couldn’t open this clip", e.message, cta)}${viewerArrows()}</div>`,
-      "normal",
-    );
-    return;
+async function editor(f, compress, cloudKey = "", session = null) {
+  const switching = !!session?.context;
+  const context = switching ? session.context : {
+    f, local: true, compress, profile: null, index: 0, cloudEditKey: cloudKey,
+    rootId: f.id, activeId: f.id, sequenceState: null, sequenceMode: false,
+    sequenceSources: new Map(), sequenceOrigin: null, sequenceOperation: 0,
+  };
+  if (switching) {
+    const current = () => edit === context && session.operation === context.sequenceOperation &&
+      modalName === "editor" && $("#modal").open;
+    if (!current()) return false;
+    let info;
+    try {
+      info = session.info || await call("probe", f.id);
+      if (!info?.duration) throw Error("Duration unavailable.");
+    } catch (error) {
+      if (current()) report(error);
+      return false;
+    }
+    if (!current()) return false;
+    releaseSequenceSource(context, true);
+    context.f = f;
+    context.cloudEditKey = cloudKey;
+    context.activeId = f.id;
+    context.info = info;
+    edit = context;
+  } else {
+    edit = context;
   }
-  if (edit !== context) return;
-  edit.info = info;
-  const ranges = window.ZipPlan.highlightRanges(f.bookmarks, info.duration);
+  modal("editor", titlebar(displayTitle(f.name), f.temporary ? "Temporary local working copy" : switching ? "Opening sequence piece…" : "Reading media…", "film") + (switching ? "" : spinner()), "wide");
+  go(getEncoders);
+  let info = context.info;
+  if (!switching) {
+    try {
+      info = await call("probe", f.id);
+      if (!info?.duration) throw Error("Duration unavailable.");
+    } catch (e) {
+      if (edit !== context) return;
+      const cta = f.temporary
+        ? btn("close", "Close", "", "secondary")
+        : S.user
+          ? btn("upload", "Upload original", "cloud-upload", "primary", f.id)
+          : btn("account", "Connect Zipline", "cloud", "primary");
+      modal(
+        "editor",
+        titlebar(displayTitle(f.name), f.temporary ? "Temporary local working copy · " + size(f.size) : size(f.size), "film") +
+          `<div class="mediaView viewer-surface">${empty("circle-alert", "Couldn’t open this clip", e.message, cta)}${viewerArrows()}</div>`,
+        "normal",
+      );
+      return;
+    }
+    if (edit !== context) return;
+    edit.info = info;
+    context.sequenceSources.set(f.id, { file: f, info, cloudKey, id: f.id });
+    context.sequenceHost = sequenceBridge(context);
+  }
+  const ranges = switching ? [] : window.ZipPlan.highlightRanges(f.bookmarks, info.duration);
   if (ranges.length) {
     edit.highlights = {
       defaults: ranges,
@@ -2306,6 +2459,8 @@ async function editor(f, compress, cloudKey = "") {
         <div class="trimmer stack">
           <div class="row between"><h3 class="row">${icon("scissors", 16)}Trim</h3>
             ${ranges.length ? `<button type="button" class="small secondary" id="highlightToggle" data-act="highlights" aria-pressed="false">Highlights · ${ranges.length}</button>` : ""}
+            <button type="button" class="small secondary" id="splitSegment" data-act="splitSegment">${icon("scissors", 16)}Split</button>
+            <button type="button" class="small secondary" id="mergeClips" data-act="mergeClips" aria-pressed="false">Merge</button>
             <span class="spacer"></span><small id="clipLength">${fmt(info.duration)}</small><span class="row" style="gap:2px"><button type="button" class="plain small" id="undoEdit" title="Undo (Ctrl+Z)" aria-label="Undo" aria-keyshortcuts="Control+Z" disabled>Undo</button><button type="button" class="plain small" id="redoEdit" title="Redo (Ctrl+Y or Ctrl+Shift+Z)" aria-label="Redo" aria-keyshortcuts="Control+Y Control+Shift+Z" disabled>Redo</button></span>${btn("resetTrim", "Reset", "", "plain")}</div>
           <div class="range"><div class="track" role="slider" tabindex="0" aria-label="Seek and play" title="Click or use arrow keys to play from here" aria-valuemin="0" aria-valuemax="${info.duration}" aria-valuenow="0" aria-valuetext="0:00">
             <canvas id="frames" width="1040" height="72"></canvas><span id="selection"></span><i id="playhead"></i></div>
@@ -2317,6 +2472,17 @@ async function editor(f, compress, cloudKey = "") {
             <span class="trimGroup"><label class="time">Out (s)<input type="number" step=".01" min="0" max="${info.duration}" value="${info.duration}" id="trimOut"></label><button type="button" class="trimKey" id="markOut" title="Set end at current position (O)" aria-label="Set end at current position (O)"><kbd>O</kbd></button></span>
           </div>
         </div>
+        <section id="sequencePanel" aria-label="Sequence pieces" hidden>
+          <div id="sequenceTools" class="row wrap">
+            <button type="button" class="small secondary" id="playSequence" data-act="playSequence">Play sequence</button>
+            <button type="button" class="small secondary" id="moveSegmentLeft" data-act="moveSegmentLeft" aria-label="Move piece left" disabled>Left</button>
+            <button type="button" class="small secondary" id="moveSegmentRight" data-act="moveSegmentRight" aria-label="Move piece right" disabled>Right</button>
+            <button type="button" class="small secondary" id="removeSegment" data-act="removeSegment" disabled>Remove piece</button>
+            <small id="sequenceDuration" role="status"></small>
+          </div>
+          <div id="sequenceTrack" aria-label="Sequence track"><div id="sequencePieces" style="display:contents"></div></div>
+        </section>
+        <div id="mergeTray" aria-label="Merge clips" hidden></div>
       </div>
       ${info.audio.length ? '<div id="editorSplit" role="separator" aria-orientation="vertical" aria-label="Video player width" aria-controls="editStage" tabindex="0" title="Drag to resize the video. Double-click to reset."></div>' : ""}
       <div class="editTools">
@@ -2360,8 +2526,21 @@ async function editor(f, compress, cloudKey = "") {
   </div>`,
     "wide",
   );
-  context.initialSettings = editorSettings();
-  initHistory(context);
+  if (!switching) {
+    context.initialSettings = editorSettings();
+    initHistory(context);
+  } else {
+    context.initialSettings ||= editorSettings();
+    applySequencePart(context, session.part);
+    updateHistoryButtons(context);
+  }
+  const sequencePlayback = switching ? context.sequencePlayback : null;
+  if (sequencePlayback) context.sequencePlayback = null;
+  try {
+    window.ZipSequenceEditor?.mount?.(context, context.sequenceHost || sequenceBridge(context));
+  } finally {
+    if (sequencePlayback) context.sequencePlayback = sequencePlayback;
+  }
   bindPlayer(context);
   bindTimeline(context);
   bindEditorSplit(context);
@@ -2371,7 +2550,7 @@ async function editor(f, compress, cloudKey = "") {
   });
   for (const [id, direction] of [["undoEdit", -1], ["redoEdit", 1]])
     $("#" + id).addEventListener("click", () => {
-      if (edit === context) moveHistory(context, direction);
+      if (edit === context) go(() => moveHistory(context, direction));
     });
   for (const button of $$(".trackChoice .trackMute")) {
     button.addEventListener("click", () => {
@@ -2421,6 +2600,7 @@ async function editor(f, compress, cloudKey = "") {
         if (edit !== context) return;
         const transaction = historyTransaction(context);
         syncTrackLevels();
+        window.ZipSequenceEditor?.sync?.(context, true);
         estimate();
         commitHistory(transaction);
       });
@@ -2475,6 +2655,7 @@ async function editor(f, compress, cloudKey = "") {
   }
   filmstrip(context);
   estimate();
+  window.ZipSequenceEditor?.refresh?.(context);
 }
 function showPlayhead(time) {
   const duration = edit.info.duration,
@@ -3222,7 +3403,7 @@ function audioMix() {
   const audio = [], volumes = {};
   for (const { index } of edit.info.audio) {
     const level = $("#volume" + index).valueAsNumber;
-    if (!$("#audio" + index).checked || level === 0) continue;
+    if (!$("#audio" + index).checked) continue;
     audio.push(index);
     volumes[index] = level;
   }
@@ -3282,6 +3463,34 @@ function estimate() {
   ))
     el.disabled = busy;
   $('[data-act="playTrim"]').disabled = busy || invalidCut || !$("#viewer");
+  const sequenceState = edit.sequenceState,
+    sequenceParts = Array.isArray(sequenceState) ? sequenceState : sequenceState?.parts || [],
+    sequenceIndex = Array.isArray(sequenceState) ? 0 :
+      sequenceState?.selected ?? sequenceState?.selectedIndex ?? sequenceState?.index ?? sequenceState?.active ?? 0,
+    sequenceBusy = busy || !!edit.sequenceUI?.busy || !!edit.sequenceHost?.busy?.(),
+    sequenceShare = !edit.batch && !!(edit.sequenceState || edit.sequenceMode);
+  let sequenceDuration = 0, sequenceError = null;
+  if (sequenceShare) {
+    try {
+      if (!sequenceParts.length || sequenceParts.length > 32 || !edit.rootId)
+        throw Error("Sequence draft is not ready.");
+      if (typeof window.ZipSequenceEditor?.validPart !== "function" ||
+          typeof window.ZipSequenceEditor?.duration !== "function")
+        throw Error("Sequence editing is unavailable. Reload the editor scripts.");
+      for (const part of sequenceParts)
+        window.ZipSequenceEditor.validPart(part, edit.sequenceHost?.info?.(part.id));
+      sequenceDuration = window.ZipSequenceEditor.duration(edit);
+    } catch (error) {
+      sequenceError = error;
+    }
+  }
+  const sequenceNote = `Sequence · ${sequenceParts.length} piece${sequenceParts.length === 1 ? "" : "s"} · ${fmt(Number(sequenceDuration) || 0)} · Original clips kept`;
+  const split = $("#splitSegment");
+  if (split) split.disabled = sequenceBusy || !!edit.batch || sequenceParts.length >= 32;
+  const connect = $('#modal .modalFoot [data-act="account"]');
+  if (connect) connect.disabled = sequenceBusy || !!edit.batch;
+  if ($("#moveSegmentLeft")) $("#moveSegmentLeft").disabled = sequenceBusy || !edit.sequenceState || sequenceIndex <= 0;
+  if ($("#moveSegmentRight")) $("#moveSegmentRight").disabled = sequenceBusy || !edit.sequenceState || sequenceIndex >= sequenceParts.length - 1;
   $("#selection").style.left = invalidCut ? "0%" : (100 * o.start) / info.duration + "%";
   $("#selection").style.width = invalidCut ? "0%" : (100 * (o.end - o.start)) / info.duration + "%";
   $(".editMain").style.setProperty("--wave-start", invalidCut ? "0%" : (100 * o.start) / info.duration + "%");
@@ -3296,7 +3505,7 @@ function estimate() {
           ? "Stereo mix"
           : "Single track";
   const actions = $$('[data-act="shareEdit"],[data-act="export"]');
-  for (const b of actions) b.disabled = busy;
+  for (const b of actions) b.disabled = sequenceShare ? sequenceBusy || !!sequenceError : busy;
   $("#editError").textContent = "";
   const share = $('#modal [data-act="shareEdit"]');
   const copy = $('#modal [data-act="copy"]');
@@ -3304,40 +3513,52 @@ function estimate() {
   if (share) share.hidden = false;
   if (edit.batch) updateHighlights(o, invalidSettings);
   try {
+    if (sequenceError) throw sequenceError;
     if (invalidSettings) throw Error("Choose a size from 1 to 16,384 MiB.");
     if (invalidCut) throw Error("Choose valid trim points.");
-    const p = plan(info, o);
-    if (!edit.batch) {
-      if (copy) copy.hidden = !p.copy;
-      if (share) share.hidden = !!copy && p.copy;
-      const cleanup = share && !share.hidden && !edit.batch && !edit.cloudEditKey &&
-        removableRecording(edit.f) && S.settings.removeAfterUpload !== false;
-      const zpCapture = edit.f.captureKind || edit.f.recording || (edit.f.location === S.clips && edit.f.type === "video/mp4"),
-        mixedCapture = zpCapture && info.audio.length > 1 && p.copy;
-      $("#shareNote").textContent = (mixedCapture
-        ? "Full clip · All audio tracks mixed locally"
-        : p.copy ? "Full clip · All audio tracks" : o.audio.length ? "Selected clip and audio" : "Muted clip") +
-        (cleanup ? p.copy ? " · Original removed after upload verification" : " · You’ll confirm before deleting the original" : "");
-      $("#shareNote").title = (p.copy
-        ? mixedCapture
-          ? "Microphone and extra audio devices are mixed locally into one stereo soundtrack before upload."
-          : "Sharing sends the full video with every audio track, including any microphone audio."
-        : "Sharing sends your edit with the selected audio tracks.") +
-        (cleanup ? p.copy
-          ? " ZP control deletes the local original after Zipline verifies the upload."
-          : " Before uploading, you’ll confirm that ZP control can delete the local original once Zipline verifies the edit." : "");
+    if (sequenceShare) {
+      if (copy) copy.hidden = true;
+      if (share) share.hidden = false;
+      $("#shareNote").textContent = sequenceNote;
+      $("#shareNote").title = "Sharing creates a new sequence clip. Original clips are not removed.";
+      $("#estimate").innerHTML =
+        `<div class="row"><small>Sequence</small><span class="tag">${sequenceParts.length} piece${sequenceParts.length === 1 ? "" : "s"}</span></div>
+      <strong>${fmt(Number(sequenceDuration) || 0)}</strong>
+      <div class="line"></div><div class="row"><small>Output</small><small>New clip · Originals kept</small></div>`;
+    } else {
+      const p = plan(info, o);
+      if (!edit.batch) {
+        if (copy) copy.hidden = !p.copy;
+        if (share) share.hidden = !!copy && p.copy;
+        const cleanup = share && !share.hidden && !edit.batch && !edit.cloudEditKey &&
+          removableRecording(edit.f) && S.settings.removeAfterUpload !== false;
+        const zpCapture = edit.f.captureKind || edit.f.recording || (edit.f.location === S.clips && edit.f.type === "video/mp4"),
+          mixedCapture = zpCapture && info.audio.length > 1 && p.copy;
+        $("#shareNote").textContent = (mixedCapture
+          ? "Full clip · All audio tracks mixed locally"
+          : p.copy ? "Full clip · All audio tracks" : o.audio.length ? "Selected clip and audio" : "Muted clip") +
+          (cleanup ? p.copy ? " · Original removed after upload verification" : " · You’ll confirm before deleting the original" : "");
+        $("#shareNote").title = (p.copy
+          ? mixedCapture
+            ? "Microphone and extra audio devices are mixed locally into one stereo soundtrack before upload."
+            : "Sharing sends the full video with every audio track, including any microphone audio."
+          : "Sharing sends your edit with the selected audio tracks.") +
+          (cleanup ? p.copy
+            ? " ZP control deletes the local original after Zipline verifies the upload."
+            : " Before uploading, you’ll confirm that ZP control can delete the local original once Zipline verifies the edit." : "");
+      }
+      const bytes = p.estimate;
+      const saved = Math.round((1 - bytes / info.size) * 100);
+      $("#estimate").innerHTML =
+        `<div class="row"><small>${p.copy ? "File size" : "Estimated size"}</small>${saved > 0 ? `<span class="tag good">−${saved}%</span>` : ""}</div>
+      <strong>${size(bytes)}</strong>
+      <div class="line"></div><div class="row"><small>Picture</small><small>${p.copy ? info.width + " × " + info.height : p.w + " × " + p.h} · ${Math.round(p.copy ? info.fps : p.fps)} fps</small></div>
+      <div class="row"><small>Encoding</small><small>${p.copy ? "Original" : p.keepVideo ? "Video copied" : "H.264 · " + (p.kbps / 1000).toFixed(1) + " Mb/s"}</small></div>`;
     }
-    const bytes = p.estimate;
-    const saved = Math.round((1 - bytes / info.size) * 100);
-    $("#estimate").innerHTML =
-      `<div class="row"><small>${p.copy ? "File size" : "Estimated size"}</small>${saved > 0 ? `<span class="tag good">−${saved}%</span>` : ""}</div>
-    <strong>${size(bytes)}</strong>
-    <div class="line"></div><div class="row"><small>Picture</small><small>${p.copy ? info.width + " × " + info.height : p.w + " × " + p.h} · ${Math.round(p.copy ? info.fps : p.fps)} fps</small></div>
-    <div class="row"><small>Encoding</small><small>${p.copy ? "Original" : p.keepVideo ? "Video copied" : "H.264 · " + (p.kbps / 1000).toFixed(1) + " Mb/s"}</small></div>`;
   } catch (e) {
     $("#editError").textContent = e.message;
     $("#estimate").innerHTML = "";
-    if ($("#shareNote")) $("#shareNote").textContent = "";
+    if ($("#shareNote")) $("#shareNote").textContent = sequenceShare ? sequenceNote : "";
     for (const b of actions) b.disabled = true;
   }
   updateHistoryButtons();
@@ -3461,11 +3682,25 @@ async function queueFile(f, options = {}, grants = {}) {
     }
     closeRecordingConfirm();
   }
+  const sequence = !!ctx && !!(ctx.sequenceState || ctx.sequenceMode) && !ctx.batch;
   if (!options.exportOnly && !S.user) {
     account(f.temporary ? "" : f.id);
     return;
   }
-  const removeRecording = recordingShare(ctx, f, options, grants);
+  let sequenceRequest = null;
+  if (sequence) {
+    const seqPayload = window.ZipSequenceEditor?.queue?.(ctx, { exportOnly: !!options.exportOnly });
+    const seqParts = seqPayload?.sequence ?? seqPayload?.parts;
+    const seqId = seqPayload?.id || ctx.rootId;
+    if (!seqId || !Array.isArray(seqParts) || seqParts.length === 0)
+      throw Error("Sequence draft is not ready. Add at least one piece before sharing or saving.");
+    sequenceRequest = {
+      id: seqId,
+      sequence: seqParts,
+      options: { ...seqPayload.options, local: true, force: true, exportOnly: !!options.exportOnly },
+    };
+  }
+  const removeRecording = sequence ? false : recordingShare(ctx, f, options, grants);
   if (removeRecording && !plan(ctx.info, options).copy && !grants.confirmDiscardOriginal) {
     confirmRecordingShare(ctx, f, options);
     return;
@@ -3476,7 +3711,8 @@ async function queueFile(f, options = {}, grants = {}) {
   syncViewerNav();
   if (ctx) updateHistoryButtons(ctx);
   try {
-    await call("queue", {
+    if (sequenceRequest) await call("queue", sequenceRequest);
+    else await call("queue", {
       id: f.id,
       options,
       ...(removeRecording ? { removeRecording: true } : {}),
@@ -3494,6 +3730,7 @@ async function queueFile(f, options = {}, grants = {}) {
   if (options.exportOnly || tab !== "library") navigate("transfers");
 }
 function account(id) {
+  if (!S.user && edit?.info && !edit.batch && modalName === "editor") return connectInEditor(edit);
   if (id) restore = { id, options: edit?.info && edit.local ? editOptions() : null };
   else if (edit?.f?.temporary) restore = null;
   sectionTab = "account";
@@ -3610,7 +3847,7 @@ const shortcutPrompt = "Press your shortcut now. Mouse 4 and Mouse 5 work too. E
 const shortcutFields = () => [
   ["recordKey", "Start or stop recording"],
   ["replayKey", "Save instant replay"],
-  ["startReplayKey", "Start instant replay"],
+  ["startReplayKey", "Start or stop instant replay"],
   ["replay15Key", replayLabel(15)],
   ["replay30Key", replayLabel(30)],
   ["replay60Key", replayLabel(60)],
@@ -3765,7 +4002,10 @@ window.addEventListener("mousedown", shortcutMouse, true);
 window.addEventListener("mouseup", shortcutMouse, true);
 window.addEventListener("auxclick", shortcutMouse, true);
 window.addEventListener("blur", endShortcut);
-window.addEventListener("pagehide", endShortcut);
+window.addEventListener("pagehide", () => {
+  endShortcut();
+  window.ZipMic.dispose();
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) endShortcut();
 });
@@ -3800,9 +4040,7 @@ function settings() {
       `<div class="accountOverview">${summary}${metrics}</div>` +
       toolsSection(
         S.user ? "Update connection" : "Connect your Zipline",
-        `<div class="settingsRows">${field("Server address", textInput("server", st.server, "https://zipline.example.com"))}
-      ${field("Public link address", textInput("cdn", st.cdn, "Leave blank to use the server"), "Optional address for shared files. ZP control never sends your API token here.")}
-      ${field("API token", textInput("token", "", "Paste your token", "password"), "Use the token from your Zipline account settings.")}</div>
+        `<div class="settingsRows">${connectionFields()}</div>
       <div class="settingsActions"><div class="help spacer">${iconInline("shield-check")} ${S.sessionOnly ? "Session only on this device." : "Encrypted for your Windows account."}</div>
       ${btn("connect", S.user ? "Test & update" : "Connect Zipline", "cloud", "primary")}</div><div class="error" id="connError"></div>`,
         "Connect to upload files and share links. You can still record offline.",
@@ -3961,20 +4199,87 @@ async function saveSettings() {
   settings();
   toast("Settings saved");
 }
+function connectionFields(prefix = "") {
+  const input = (id, value, placeholder, type) => textInput(prefix + id, value, placeholder, type);
+  return `${field("Server address", input("server", S.settings.server, "https://zipline.example.com"))}
+    ${field("Public link address", input("cdn", S.settings.cdn, "Leave blank to use the server"), "Optional address for shared files. ZP control never sends your API token here.")}
+    ${field("API token", input("token", "", "Paste your token", "password"), "Use the token from your Zipline account settings.")}`;
+}
+async function connectAccount(prefix = "") {
+  const read = id => $("#" + prefix + id), token = read("token");
+  S = await call("connect", {
+    server: read("server").value.trim(),
+    cdn: read("cdn").value.trim(),
+    token: token.value,
+  });
+  resetCloudAccount();
+  token.value = "";
+  toast("Connected to " + S.user.name);
+  go(refreshStats);
+}
+
+// Keep the local timeline, undo stack and live mixer mounted throughout sign-in.
+// Connecting never submits the edit. Sharing is a separate, explicit action.
+function connectInEditor(ctx) {
+  if ($("#editorAccount") || ctx.busy || ctx.queueBusy || ctx.sequenceHost?.busy?.()) return;
+  window.ZipSequenceEditor.stop(ctx);
+  $("#viewer")?.pause();
+  const dialog = document.createElement("dialog");
+  dialog.id = "editorAccount";
+  dialog.setAttribute("aria-labelledby", "editorAccountTitle");
+  dialog.innerHTML = `<div class="modalBody stack">
+    <h2 id="editorAccountTitle">Connect Zipline</h2>
+    ${connectionFields("editor-")}
+    <small>${S.sessionOnly ? "Session only on this device." : "Encrypted for your Windows account."}</small>
+    <div class="error" role="alert"></div>
+    <div class="row"><span class="spacer"></span><button type="button" class="secondary">Cancel</button>
+    <button type="button" class="primary">Connect</button></div></div>`;
+  $("#modal").append(dialog);
+  const cancel = dialog.querySelector(".secondary"), submit = dialog.querySelector(".primary");
+  const error = dialog.querySelector(".error");
+  dialog.addEventListener("keydown", event => {
+    event.stopPropagation();
+    if (event.key === "Enter" && event.target.id === "editor-token") submit.click();
+  });
+  dialog.addEventListener("cancel", event => {
+    if (submit.disabled) event.preventDefault();
+  });
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  cancel.onclick = () => dialog.close();
+  submit.onclick = async () => {
+    if (edit !== ctx || submit.disabled) return;
+    submit.disabled = cancel.disabled = true;
+    submit.textContent = "Connecting…";
+    error.textContent = "";
+    try {
+      await connectAccount("editor-");
+    } catch (e) {
+      submit.disabled = cancel.disabled = false;
+      submit.textContent = "Connect";
+      error.textContent = e.message;
+      return;
+    }
+    dialog.close();
+    renderShell();
+    if (edit !== ctx || modalName !== "editor") return;
+    const action = $('#modal .modalFoot [data-act="account"]');
+    if (action) action.outerHTML = btn("shareEdit", "Share on Zipline", "cloud-upload", "primary");
+    if (ctx.sequenceMergeOpen) {
+      ctx.sequenceMerge?.destroy();
+      ctx.sequenceMerge = null;
+      window.ZipSequenceEditor.mount(ctx, ctx.sequenceHost);
+    }
+    estimate();
+    $('#modal .modalFoot [data-act="shareEdit"]')?.focus({ preventScroll: true });
+  };
+  dialog.showModal();
+}
 async function connect() {
   const b = $('[data-act="connect"]');
   b.disabled = true;
   b.textContent = "Connecting…";
   try {
-    S = await call("connect", {
-      server: $("#server").value.trim(),
-      cdn: $("#cdn").value.trim(),
-      token: $("#token").value,
-    });
-    resetCloudAccount();
-    if ($("#token")) $("#token").value = "";
-    toast("Connected to " + S.user.name);
-    go(refreshStats);
+    await connectAccount();
     if (restore) {
       const { id, options: o } = restore;
       restore = null;
@@ -4040,7 +4345,7 @@ function syncGameOnly() {
 }
 const captureKeys = [
   "game", "fps", "height", "seconds", "mbps", "system", "gameOnly", "mic",
-  "cursor", "encoder", "micDevice", "outputDevice", "extraAudio",
+  "cursor", "encoder", "micDevice", "micVolume", "outputDevice", "extraAudio",
 ];
 function captureFields(value, keys = captureKeys) {
   return Object.fromEntries(
@@ -4075,7 +4380,7 @@ async function saveCaptureSettings(autoReplay, cfg = captureForm()) {
   validateExtraAudio({ ...cfg, extraAudio });
   cfg = { ...cfg, extraAudio: extraAudio.filter((device) => device.name) };
   const keys = autoReplay
-    ? ["fps", "height", "seconds", "mbps", "cursor", "encoder", "mic", "micDevice", "outputDevice", "extraAudio"]
+    ? ["fps", "height", "seconds", "mbps", "cursor", "encoder", "mic", "micDevice", "micVolume", "outputDevice", "extraAudio"]
     : captureKeys;
   const updates = { capture: captureSettings(cfg, keys) };
   if (autoReplay) updates.autoReplay = autoReplay;
@@ -4181,6 +4486,8 @@ function bindExtraAudioDevices() {
     rememberExtraAudio();
     list.lastElementChild.querySelector(".extraAudioKind").focus();
   });
+  window.ZipMic.mount();
+  $("#micVolume").addEventListener("input", rememberCaptureForm);
   for (const id of ["micDevice", "outputDevice"])
     $("#" + id)?.addEventListener("change", () => {
       rememberCaptureForm();
@@ -4197,6 +4504,7 @@ function captureDeviceFields() {
   const c = { ...S.settings.capture, ...lastCapture };
   return `<div class="stack captureDevices"><div class="audioDeviceGroup">
     ${field("Microphone input", select("micDevice", deviceChoices([], c.micDevice || ""), c.micDevice || ""))}
+    ${window.ZipMic.markup(c.micVolume)}
     ${field("System audio output", select("outputDevice", deviceChoices([], c.outputDevice || ""), c.outputDevice || ""))}
     </div><div class="audioDeviceGroup"><div class="audioGroupHead"><label>Additional audio devices</label>
     <button type="button" id="addAudioDevice"${extraAudioDraft().length >= 6 ? " disabled" : ""}>Add device</button></div>
@@ -4213,6 +4521,7 @@ function rememberCaptureForm() {
   lastCapture = { ...lastCapture, ...captureForm(), extraAudio: extraAudioDraft(), source };
 }
 async function loadCaptureDevices() {
+  window.ZipMic.discard();
   const request = ++devicesRequest;
   const status = $("#deviceStatus");
   if (status) status.textContent = "Loading audio devices…";
@@ -4298,6 +4607,7 @@ function captureForm() {
     cursor: checked("#cap_cursor", !!c.cursor),
     encoder: read("capEnc", c.encoder || "auto"),
     micDevice: read("micDevice", c.micDevice || ""),
+    micVolume: +read("micVolume", c.micVolume ?? 100),
     outputDevice: read("outputDevice", c.outputDevice || ""),
     extraAudio: extraAudioDraft().filter((device) => device.name),
   };
@@ -4437,6 +4747,7 @@ async function refreshCaptureSources() {
 }
 
 async function capturePage(preserveDraft = true) {
+  window.ZipMic.dispose();
   if (!preserveDraft) lastCapture = null;
   const st = S.settings,
     c = st.capture;
@@ -4486,7 +4797,7 @@ async function capturePage(preserveDraft = true) {
       <div class="liveActions"><div class="row wrap livePrimary">${actions}${btn("stopCapture", capture.replay ? "Stop replay" : "Stop & save", "square", "live", "", capture.replay ? "Stop replay" : "Stop and save recording")}</div>
         <small>${capture.replay ? "Stopping discards unsaved footage." + (capture.automatic ? " Replay stays off until this game closes." : "") : "Stopping saves the full recording on this PC."}</small>
         <small>${cc.source?.startsWith("hmonitor:") ? "Other apps and notifications may be visible. " : ""}${hint}</small></div>
-      <div class="liveHotkeys">${shortcuts}${hotkey(st.recordKey, capture.replay ? "Stop replay" : "Stop & save")}</div>
+      <div class="liveHotkeys">${shortcuts}${hotkey(capture.replay ? st.startReplayKey || st.recordKey : st.recordKey, capture.replay ? "Stop replay" : "Stop & save")}</div>
     </div></div>`;
     return;
   }
@@ -4509,7 +4820,7 @@ async function capturePage(preserveDraft = true) {
     <div class="studioGrid">
       <div class="studioActions stack">
         <section class="captureAction"><div class="actionHeading"><h3>Instant replay</h3><p>Replay captures your game. If no game is detected, it records the active display, including other apps and notifications.</p></div>
-          <div class="actionControl"><div class="spacer">${btn("startReplay", "Start replay", "history", "primary fill")}</div><span class="actionHotkey"><small>Start</small><kbd>${esc(st.startReplayKey || "No shortcut")}</kbd></span><span class="actionHotkey"><small>Save replay</small><kbd>${esc(st.replayKey || "No shortcut")}</kbd></span></div>
+          <div class="actionControl"><div class="spacer">${btn("startReplay", "Start replay", "history", "primary fill")}</div><span class="actionHotkey"><small>Start / stop</small><kbd>${esc(st.startReplayKey || st.recordKey || "No shortcut")}</kbd></span><span class="actionHotkey"><small>Save replay</small><kbd>${esc(st.replayKey || "No shortcut")}</kbd></span></div>
         </section>
         ${automaticReplayPanel(auto)}
         ${message(clipNotice("Saved replays"))}
@@ -4609,7 +4920,7 @@ async function capturePage(preserveDraft = true) {
 }
 async function startCapture(replay, shortcut = false) {
   if (capBusy) return;
-  if (capture) return;
+  if (capture) return replay ? toggleReplayAction() : undefined;
   const inStudio = tab === "capture" && $("#source");
   if (!inStudio && (!shortcut || !lastCapture?.source)) {
     navigate("capture");
@@ -4631,6 +4942,7 @@ async function startCapture(replay, shortcut = false) {
     throw Error("Select a game window to capture game audio only.");
   if (!Number.isInteger(cfg.mbps) || cfg.mbps < 1 || cfg.mbps > 100)
     throw Error("Choose a bitrate from 1 to 100 Mb/s.");
+  window.ZipMic.discard();
   capBusy = true;
   const buttons = $$('[data-act="startRec"],[data-act="startReplay"]');
   buttons.forEach((b) => (b.disabled = true));
@@ -4646,6 +4958,12 @@ async function startCapture(replay, shortcut = false) {
   }
 }
 
+async function toggleReplayAction(target) {
+  if (target) return;
+  if (!capture) return startReplayShortcut();
+  if (!capture.replay || listening || capBusy || replayBusy) return;
+  return stopCapture({ replayOnly: true, started: capture.started });
+}
 async function startReplayShortcut() {
   if (listening || capture || capBusy || replayBusy) return;
   const inStudio = tab === "capture" && $("#source"),
@@ -4662,13 +4980,14 @@ async function startReplayShortcut() {
       autoSound = $("#autoReplaySound")?.checked ?? true;
     if (
       micDevice !== (S.settings.capture?.micDevice || "") ||
+      (form?.micVolume ?? 100) !== (S.settings.capture?.micVolume ?? 100) ||
       outputDevice !== (S.settings.capture?.outputDevice || "") ||
       JSON.stringify(form?.extraAudio.filter((device) => device.name)) !== JSON.stringify(S.settings.capture?.extraAudio || []) ||
       form?.extraAudio.some((device) => !device.name) ||
       autoMic !== (S.settings.autoReplay?.mic !== false) ||
       autoSound !== (S.settings.autoReplay?.sound !== false)
     )
-      throw Error("Save your audio changes before starting replay.");
+      throw Error("Save audio changes before replay.");
   }
   if (cfg) {
     const extraAudio = cfg.extraAudio || [];
@@ -4676,6 +4995,7 @@ async function startReplayShortcut() {
     cfg.extraAudio = extraAudio.filter((device) => device.name);
   }
   const cfgOrNull = cfg ? captureConfig(cfg, true) : null;
+  window.ZipMic.discard();
   capBusy = true;
   try {
     if (cfg) {
@@ -4778,12 +5098,14 @@ function dismissReplayOffer() {
   replayOffer = null;
   renderReplayOffer();
 }
-async function stopCapture() {
-  if (!capture || capBusy) return;
+async function stopCapture(payload = null) {
+  if (!capture || capBusy || replayBusy) return;
+  if (payload && (payload.replayOnly !== true || !capture.replay || payload.started !== capture.started)) return;
   const rec = capture;
   capBusy = true;
   try {
-    await call("stopCapture");
+    if (payload) await call("stopCapture", payload);
+    else await call("stopCapture");
     toast(rec.replay ? "Replay stopped" : "Recording saved on this PC");
   } finally {
     capBusy = false;
@@ -5378,8 +5700,23 @@ async function action(key, id, target) {
       return toggleHighlights();
     case "exportHighlights":
       return exportHighlights();
+    case "splitSegment":
+      return !edit?.batch && window.ZipSequenceEditor?.split?.(edit);
+    case "mergeClips":
+      return !edit?.batch && window.ZipSequenceEditor?.toggleMerge?.(edit);
+    case "playSequence":
+      if (edit?.batch) return;
+      if (edit?.sequencePlayback?.active) return window.ZipSequenceEditor?.stop?.(edit);
+      return window.ZipSequenceEditor?.play?.(edit);
+    case "removeSegment":
+      return !edit?.batch && window.ZipSequenceEditor?.remove?.(edit);
+    case "moveSegmentLeft":
+      return !edit?.batch && window.ZipSequenceEditor?.move?.(edit, -1);
+    case "moveSegmentRight":
+      return !edit?.batch && window.ZipSequenceEditor?.move?.(edit, 1);
     case "resetTrim":
       if (edit.batch) return loadCut(edit.highlights.defaults[edit.highlights.active]);
+      if (edit.sequenceState || edit.sequenceMode) return resetSequence();
       trim("in", 0);
       trim("out", edit.info.duration);
       syncTrackLevels();
@@ -5421,8 +5758,7 @@ async function action(key, id, target) {
       return capture ? stopCapture() : startCapture(false, !target);
     case "startRec":
       return startCapture(false);
-    case "startReplay":
-      return target && $("#source")?.value ? startCapture(true) : startReplayShortcut();
+    case "startReplay": return target && $("#source")?.value ? startCapture(true) : capture ? toggleReplayAction(target) : startReplayShortcut();
     case "quickStartReplay":
       return startReplayShortcut();
     case "replay":
@@ -5572,9 +5908,18 @@ function receive(kind, v) {
     case "notice":
       toast(v, "bad");
       break;
-    case "action":
+    case "action": {
+      if (v && typeof v === "object") {
+        if (v.repeat || v.repeated) return;
+        return;
+      }
+      if (typeof v !== "string" || !v) return;
       if (listening && ["record", "startReplay", "replay", "replay15", "replay30", "replay60", "bookmark", "library", "paste"].includes(v)) return;
       go(() => action(v, ""));
+      break;
+    }
+    case "micLevel":
+      window.ZipMic.level(v);
       break;
     case "picked":
       onPick(v);
@@ -5588,6 +5933,8 @@ function receive(kind, v) {
       break;
     case "hidden":
       inTray = true;
+      window.ZipMic.discard();
+      $("#editorAccount")?.close();
       refreshRecord();
       if (deleteReview) closeModal();
       endShortcut();

@@ -1,3 +1,5 @@
+#[path = "sequence_jobs.rs"]
+mod sequence_jobs;
 #[path = "recording_share.rs"]
 mod recording_share;
 
@@ -30,6 +32,8 @@ pub struct Job {
     pub mtime: u64,
     pub video: bool,
     pub options: Options,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<sequence_jobs::SequenceJob>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight: Option<usize>,
     pub scope: String,
@@ -64,6 +68,7 @@ fn managed_capture(j: &Job) -> bool {
     matches!(j.clip_kind.as_str(), "recording" | "replay" | "highlight")
         && !j.automatic
         && j.remove_after_upload
+        && j.sequence.is_none()
         && !j.is_edit()
         && !j.options.export_only
         && j.highlight.is_none()
@@ -312,8 +317,106 @@ impl Core {
         }
         Ok(ids)
     }
+    fn check_sequence_options(&self, o: &Options) -> Result<()> {
+        ensure!(
+            o.local && o.force && matches!(o.preset.as_str(), "original" | "custom"),
+            "Invalid sequence export options."
+        );
+        if o.preset == "custom" {
+            ensure!(
+                o.size.is_none_or(|v| v.is_finite() && (1. ..=16384.).contains(&v))
+                    && o.height.is_none_or(|v| (144..=4320).contains(&v))
+                    && o.fps.is_none_or(|v| v.is_finite() && (10. ..=144.).contains(&v))
+                    && o.kbps.is_none_or(|v| (100..=150000).contains(&v)),
+                "Invalid custom sequence export options."
+            );
+        }
+        self.tools.encoder(&o.encoder)?;
+        Ok(())
+    }
+
+    fn enqueue_sequence(self: &Arc<Self>, v: &Value) -> Result<Value> {
+        ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
+        ensure!(v.get("sequence").is_some_and(Value::is_array), "Invalid sequence.");
+        ensure!(
+            !v.get("removeRecording").is_some_and(|x| x != &Value::Bool(false))
+                && !v.get("confirmDiscardOriginal").is_some_and(|x| x != &Value::Bool(false)),
+            "Sequence jobs cannot remove original recordings."
+        );
+        ensure!(v["options"].is_object(), "Missing export options.");
+        let options: Options = serde_json::from_value(v["options"].clone())?;
+        self.check_sequence_options(&options)?;
+        let (item, edit_lease) = self.edit_source(text(v, "id")?)?;
+        ensure!(item.kind.starts_with("video/"), "Choose a video to export.");
+        let temporary = edit_lease.is_some();
+        let seq = sequence_jobs::SequenceJob::prepare(self, v)?;
+        let id = uid();
+        let name = edited_name(&item);
+        {
+            let mut state = self.data.lock();
+            ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
+            let scope = state.scope();
+            ensure!(
+                options.export_only || !scope.is_empty(),
+                "Connect your Zipline account in Settings."
+            );
+            if !temporary {
+                ensure!(
+                    state.library.iter().any(|entry| entry.id == item.id),
+                    "File no longer in Library."
+                );
+            }
+            state.jobs.insert(
+                0,
+                Job {
+                    id: id.clone(),
+                    automatic: false,
+                    library_id: item.id,
+                    name,
+                    game: item.game,
+                    file: item.file,
+                    size: item.size,
+                    mtime: item.created,
+                    video: true,
+                    options,
+                    sequence: Some(seq),
+                    edit_lease,
+                    scope,
+                    created: now(),
+                    stage: "Queued".into(),
+                    remove_after_upload: false,
+                    clip_kind: String::new(),
+                    saved_id: String::new(),
+                    recording_confirmed: false,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Err(e) = self.save() {
+            let removed = {
+                let mut state = self.data.lock();
+                state
+                    .jobs
+                    .iter()
+                    .position(|j| j.id == id)
+                    .map(|index| state.jobs.remove(index))
+            };
+            drop(removed);
+            return Err(e);
+        }
+        self.job_event();
+        self.pump();
+        Ok(json!(id))
+    }
+
     pub fn enqueue(self: &Arc<Self>, v: &Value) -> Result<Value> {
         ensure!(!self.closing.load(Ordering::Acquire), "ZP control is closing.");
+        if v.get("sequence").is_some()
+            || v.get("parts").is_some()
+            || v.get("rootId").is_some()
+        {
+            return self.enqueue_sequence(v);
+        }
         let (item, edit_lease) = self.edit_source(text(v, "id")?)?;
         let temporary = edit_lease.is_some();
         let options: Options = serde_json::from_value(v["options"].clone())?;
@@ -493,6 +596,18 @@ impl Core {
     pub fn job_action(self: &Arc<Self>, v: &Value) -> Result<Value> {
         let key = text(v, "id")?;
         let action = text(v, "action")?;
+        let sequence_options = if action == "retry" {
+            let s = self.data.lock();
+            s.jobs
+                .iter()
+                .find(|j| j.id == key)
+                .and_then(|j| j.sequence.as_ref().map(|_| j.options.clone()))
+        } else {
+            None
+        };
+        if let Some(options) = sequence_options {
+            self.check_sequence_options(&options)?;
+        }
         {
             let mut s = self.data.lock();
             let scope = s.scope();
@@ -504,8 +619,21 @@ impl Core {
             match action {
                 "retry" => {
                     ensure!(!j.local_removed || j.remote.is_some(), "The local file was deleted.");
+                    if let Some(seq) = &j.sequence {
+                        ensure!(
+                            j.remote.is_some() || seq.ready(),
+                            "The edited copy is no longer available. Open it again."
+                        );
+                        ensure!(
+                            j.options.export_only || (!scope.is_empty() && scope == j.scope),
+                            "Reconnect the original account before retrying."
+                        );
+                    }
                     ensure!(
-                        !j.is_edit() || j.edit_lease.is_some() || j.remote.is_some(),
+                        j.sequence.is_some()
+                            || !j.is_edit()
+                            || j.edit_lease.is_some()
+                            || j.remote.is_some(),
                         "The edited copy is no longer available. Open it again."
                     );
                     ensure!(
@@ -517,7 +645,8 @@ impl Core {
                         "This job cannot be retried."
                     );
                     ensure!(
-                        (j.options.export_only && !(j.is_edit() && j.remote.is_some()))
+                        (j.sequence.is_some() && j.options.export_only)
+                            || (j.options.export_only && !(j.is_edit() && j.remote.is_some()))
                             || (!scope.is_empty() && scope == j.scope),
                         "Reconnect the original account before retrying."
                     );
@@ -532,6 +661,9 @@ impl Core {
                     if matches!(j.stage.as_str(), "Queued" | "Waiting for account" | "Waiting for connection") {
                         j.stage = "Canceled".into();
                         j.edit_lease = None;
+                        if let Some(seq) = j.sequence.as_mut() {
+                            seq.release();
+                        }
                     }
                 }
                 "show" => {
@@ -551,6 +683,9 @@ impl Core {
         let mut failure_title = None;
         self.edit_job(id, true, |j| {
             j.edit_lease = None;
+            if let Some(seq) = j.sequence.as_mut() {
+                seq.release();
+            }
             if j.deleted {
                 j.stage = "Done".into();
                 j.preview.clear();
@@ -609,11 +744,19 @@ impl Core {
             match app.execute(&j, &cancel) {
                 Ok(Next::Done) => app.complete(&j.id, &cancel, Ok(())),
                 Ok(Next::Follow(api, remote)) => {
-                    if j.is_edit() {
-                        app.edit_job(&j.id, false, |v| v.edit_lease = None);
+                    if j.is_edit() || j.sequence.is_some() {
+                        app.edit_job(&j.id, false, |v| {
+                            v.edit_lease = None;
+                            if let Some(seq) = v.sequence.as_mut() {
+                                seq.release();
+                            }
+                        });
                     }
                     let mut j = j;
                     j.edit_lease = None;
+                    if let Some(seq) = j.sequence.as_mut() {
+                        seq.release();
+                    }
                     let owner = app.clone();
                     thread::spawn(move || {
                         let res = owner.follow(&j, &cancel, api, remote);
@@ -708,9 +851,86 @@ impl Core {
         Ok(pin)
     }
 
+    fn execute_sequence(
+        self: &Arc<Self>,
+        j: &Job,
+        seq: &sequence_jobs::SequenceJob,
+        cancel: &Cancel,
+    ) -> Result<Next> {
+        ensure!(j.video && !j.remove_after_upload, "Invalid sequence job.");
+        let o = &j.options;
+        self.check_sequence_options(o)?;
+        if !o.export_only {
+            let scope = self.data.lock().scope();
+            ensure!(
+                !scope.is_empty() && scope == j.scope,
+                "Reconnect the original Zipline account."
+            );
+        }
+        let parts = seq.validate(self)?;
+        let stem = edited_stem(&j.name);
+        let short = j.id.get(..6).context("Invalid job ID.")?;
+        let source = if o.export_only {
+            self.exports.join(format!("{stem} {short}.mp4"))
+        } else {
+            self.cache.join(format!("job-{}-{}.mp4", j.id, uid()))
+        };
+        ensure!(!source.exists(), "Stale output exists. Restart ZP control.");
+        self.stage(&j.id, "Compressing", 0);
+        let update = self.progress(&j.id);
+        let out = self.tools.render_sequence(&parts, &source, o, cancel, |p| update(p))?;
+        // The renderer exclusively creates the destination. Arm cleanup only
+        // after it returns successfully, never for a pre-existing cache path.
+        let temp = (!o.export_only).then(|| Temp(source.clone()));
+        if let Err(e) = cancelled(cancel) {
+            if o.export_only {
+                let _ = std::fs::remove_file(&source);
+            }
+            return Err(e);
+        }
+        self.edit_job(&j.id, true, |v| {
+            v.output_bytes = Some(out.bytes);
+            v.encoder = out.encoder;
+            if o.export_only {
+                v.saved_export(&source);
+            }
+        });
+        if o.export_only {
+            self.ingest(vec![source.clone()], false, &j.game)?;
+            self.notify("Export saved", &source.file_name().unwrap_or_default().to_string_lossy());
+            return Ok(Next::Done);
+        }
+        let api = self.connection()?;
+        self.stage(&j.id, "Uploading", 0);
+        let public_name = Some(format!("{stem}.mp4"));
+        let remote = api.upload(
+            &source,
+            public_name.as_deref(),
+            cancel,
+            self.progress(&j.id),
+            |waiting| self.stage(&j.id, if waiting { "Retrying" } else { "Uploading" }, 0),
+        )?;
+        self.edit_job(&j.id, false, |v| v.remote = Some(remote.clone()));
+        self.save().context("Could not save the upload receipt. Check Library before retrying.")?;
+        drop(temp);
+        Ok(Next::Follow(api, remote))
+    }
+
     fn execute(self: &Arc<Self>, j: &Job, cancel: &Cancel) -> Result<Next> {
         ensure!(!j.automatic, "Open the saved clip in On this PC to share it.");
         if let Some(remote) = &j.remote {
+            if j.sequence.is_some() {
+                ensure!(j.video && !j.remove_after_upload, "Invalid sequence job.");
+                self.check_sequence_options(&j.options)?;
+                if !j.options.export_only {
+                    let scope = self.data.lock().scope();
+                    ensure!(
+                        !scope.is_empty() && scope == j.scope,
+                        "Reconnect the original Zipline account."
+                    );
+                }
+                return Ok(Next::Follow(self.connection()?, remote.clone()));
+            }
             if j.is_edit() || !j.options.export_only {
                 ensure!(
                     self.data.lock().scope() == j.scope,
@@ -718,6 +938,9 @@ impl Core {
                 );
                 return Ok(Next::Follow(self.connection()?, remote.clone()));
             }
+        }
+        if let Some(seq) = &j.sequence {
+            return self.execute_sequence(j, seq, cancel);
         }
         let managed = managed_capture(j);
         // Keep the original pinned from validation through rendering and upload.
@@ -999,7 +1222,7 @@ impl Core {
             let mode = {
                 let mut s = self.data.lock();
                 cancelled(cancel)?;
-                if !j.is_edit() {
+                if !j.is_edit() && j.sequence.is_none() {
                     let original = s.jobs.iter().find(|job| job.id == j.id)
                         .map(|job| job.output_bytes.is_none() && job.upload_digest.is_none()
                             && job.highlight.is_none() && !job.options.export_only

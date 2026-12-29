@@ -35,6 +35,7 @@ ZP control is a Windows companion app for [Zipline](https://github.com/diced/zip
 - Record a game window or an entire display with game only/system wide audio, your microphone, and extra input and output devices simultaneously.
 - Turn bookmarks placed on recordings into highlights without cutting up the full recording.
 - Trim a clip and adjust each track as you listen. You can mute and change the volume of each track individually.
+- [Split a recording into pieces or merge several clips into one video.](wiki/Editing.md#edit-a-sequence)
 - Browse your Zipline library, filter by game and edit uploaded videos as new clips.
 - Compress a video to a size limit
 
@@ -46,8 +47,8 @@ ZP control is a Windows companion app for [Zipline](https://github.com/diced/zip
 | [Portable ZIP](https://github.com/heavy333/ZP-control/releases/latest/download/ZP-control-Windows-x64.zip) | Extract the whole folder and open `ZP control.exe`. | Download a new ZIP when you want to update. |
 
 1. Choose one download. If you're switching versions, quit the running copy from the tray first.
-2. Open **Capture** and check your audio settings.
-3. Press **Ctrl+Shift+F8** (default keybind, may be different than yours) to start replay. If no game is detected, replay captures your entire display. Press **Ctrl+Shift+F10** (default keybind, may be different than yours) to save a clip.
+2. Open **Capture** and check your audio settings. Use **[Test mic](wiki/Capture.md#audio-devices)** to hear your microphone and adjust its volume.
+3. Press **Ctrl+Shift+F8** (default keybind, may be different than yours) to start or stop replay. If no game is detected, replay captures your entire display. Press **Ctrl+Shift+F10** (default keybind, may be different than yours) to save a clip.
 
 Replays, recordings and exported highlights stay in **On this PC**. Open a clip to edit it, then choose **Share on Zipline**. Connect your server under **Settings > Account**. To keep the original after sharing, turn off **Remove local clips after verification** under **Settings > Sharing**.
 

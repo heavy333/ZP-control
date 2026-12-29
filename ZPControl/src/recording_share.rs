@@ -27,6 +27,7 @@ impl Core {
                 && managed_capture(j)
                 && !j.automatic
                 && j.remove_after_upload
+                && j.sequence.is_none()
                 && !j.options.export_only
                 && j.highlight.is_none()
                 && !j.is_edit()
@@ -45,6 +46,7 @@ impl Core {
                 && current.clip_kind == j.clip_kind
                 && !current.automatic
                 && current.remove_after_upload
+                && current.sequence.is_none()
                 && !current.options.export_only
                 && current.highlight.is_none()
                 && !current.is_edit()
@@ -178,6 +180,7 @@ impl Core {
         if !managed_capture(j)
             || j.automatic
             || !j.remove_after_upload
+            || j.sequence.is_some()
             || j.options.export_only
             || j.highlight.is_some()
             || j.is_edit()

@@ -24,10 +24,26 @@ Undo with **Ctrl+Z**. Redo with **Ctrl+Y** or **Ctrl+Shift+Z**. Volume and mute 
 
 Muted tracks stay silent in the editor and are excluded from exports and uploads. The player’s speaker button and volume only affect what you hear while editing. If loud sounds overlap, a peak limiter briefly lowers the combined signal to prevent distortion.
 
+## Edit a sequence
+
+**Cut out the middle of a recording**
+
+1. Move the playhead to the start of the part you want to cut and click **Split**.
+2. Select the piece on the right, move to the end of the unwanted section and click **Split** again.
+3. Select the middle piece and choose **Remove piece**. Press **Play sequence** to check the cut.
+
+**Join clips**
+
+Click **Merge** to open the tray below the timeline. Browse **On this PC** or, when connected, **Library**. Drag a clip onto the left half of a piece to put it before that piece, or the right half to put it after. You can also select a piece and click **Before** or **After** on a clip in the tray.
+
+Select any piece to trim it or change its mix. For example, you can mute your mic for just the first few seconds of one clip. Use **Left** and **Right** to change the order. A sequence can contain up to 32 pieces, each at least 0.05 seconds long.
+
+Choose **Save copy** to keep one MP4 on your PC, or **Share on Zipline** to upload it. Both options keep the source clips intact.
+
 ## Highlights
 
 Open a bookmarked full recording, choose the moments to keep and check the range around each bookmark. **Export** saves each highlight as a separate file in **On this PC** and keeps the full recording. Open a highlight to share it.
 
-When you share an edited recording, replay or highlight with cleanup enabled, a confirmation explains which original will be removed. Once the upload is verified and the original is gone, you cannot recover discarded footage or muted tracks. [How to keep originals](Sharing.md)
+When you share a single-clip edit, replay or highlight with cleanup enabled, a confirmation explains which original will be removed. Once the upload is verified and the original is gone, you cannot recover discarded footage or muted tracks. [How to keep originals](Sharing.md)
 
 [Wiki](Home.md)

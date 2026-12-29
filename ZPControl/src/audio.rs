@@ -1,6 +1,6 @@
 //! WASAPI loopback and microphone are kept separate through the capture file.
-use crate::media::Cancel;
-use anyhow::{bail, Context, Result};
+use crate::media::{cancelled, Cancel};
+use anyhow::{bail, ensure, Context, Result};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     SampleFormat, Stream,
@@ -655,6 +655,46 @@ fn interleave(pcm: &[[[i16; 2]; 480]], raw: &mut Vec<u8>) {
     }
 }
 
+fn scale_mic_sample(sample: i16, mic_volume: u16) -> i16 {
+    if mic_volume == 0 {
+        return 0;
+    }
+    if mic_volume == 100 {
+        return sample;
+    }
+    let scaled = i32::from(sample) * i32::from(mic_volume);
+    let rounded = if scaled >= 0 {
+        (scaled + 50) / 100
+    } else {
+        (scaled - 50) / 100
+    };
+    rounded.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+fn apply_mic_volume(
+    pcm: &mut [[[i16; 2]; 480]],
+    system: bool,
+    mic: bool,
+    mic_volume: u16,
+) {
+    if !mic || mic_volume == 100 {
+        return;
+    }
+    for frame in &mut pcm[usize::from(system)] {
+        for sample in frame {
+            *sample = scale_mic_sample(*sample, mic_volume);
+        }
+    }
+}
+
+fn peak_level(pcm: &[[i16; 2]]) -> f32 {
+    let max = pcm
+        .iter()
+        .flatten()
+        .fold(0_i32, |max, sample| max.max(i32::from(*sample).abs()));
+    (max as f32 / 32768.0).clamp(0.0, 1.0)
+}
+
 fn validate_track_count(system: bool, mic: bool, extras: usize) -> Result<()> {
     let total = usize::from(system) + usize::from(mic) + extras;
     if !(1..=8).contains(&total) {
@@ -676,7 +716,9 @@ pub fn feed(
     output_device: String,
     epoch: Instant,
     extra_audio: Vec<crate::capture::AudioDevice>,
+    mic_volume: u16,
 ) -> Result<()> {
+    ensure!(mic_volume <= 200, "Microphone volume must be between 0 and 200.");
     validate_audio_route(system, game_pid)?;
     crate::capture::validate_extra_audio(&extra_audio)?;
     validate_track_count(system, mic, extra_audio.len())?;
@@ -748,6 +790,7 @@ pub fn feed(
                     return;
                 }
             }
+            apply_mic_volume(&mut pcm, system, mic, mic_volume);
             raw.clear();
             interleave(&pcm, &mut raw);
             if pipe.write_all(&raw).is_err() {
@@ -761,19 +804,140 @@ pub fn feed(
     r.map_err(anyhow::Error::msg)
 }
 
+pub fn microphone_test(
+    device: &str,
+    cancel: &Cancel,
+    mut level: impl FnMut(f32),
+) -> Result<Vec<u8>> {
+    cancelled(cancel)?;
+    let mut input = open_inputs(false, true, None, device, "", &[])?
+        .into_iter()
+        .next()
+        .context("The microphone didn't open.")?;
+    input.queue.lock().clear();
+    let mut pcm = [[0_i16; 2]; 480];
+    let mut raw = Vec::with_capacity(500 * 480 * 4);
+    let tick = Duration::from_millis(10);
+    let mut next = Instant::now() + Duration::from_millis(35);
+    let mut peak = 0.0_f32;
+    for block in 0..500 {
+        cancelled(cancel)?;
+        let t = Instant::now();
+        if next > t {
+            thread::sleep(next - t);
+        }
+        next += tick;
+        if next + Duration::from_millis(500) < t {
+            next = t;
+        }
+        cancelled(cancel)?;
+        ensure!(
+            !input.failed.load(Ordering::Relaxed),
+            "Audio device disconnected during microphone test. Check Windows sound settings and try again."
+        );
+        input.block(&mut pcm)?;
+        interleave(std::slice::from_ref(&pcm), &mut raw);
+        peak = peak.max(peak_level(&pcm));
+        if (block + 1) % 10 == 0 {
+            level(peak);
+            peak = 0.0;
+        }
+    }
+    cancelled(cancel)?;
+    ensure!(
+        !input.failed.load(Ordering::Relaxed),
+        "Audio device disconnected during microphone test. Check Windows sound settings and try again."
+    );
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
     use super::{
-        claim_endpoint, exact_device, interleave, resolve_inputs, selectable_names,
-        validate_audio_route, validate_track_count, Direction, PlannedInput,
+        apply_mic_volume, claim_endpoint, exact_device, interleave, microphone_test, peak_level,
+        resolve_inputs, scale_mic_sample, selectable_names, validate_audio_route,
+        validate_track_count, Direction, PlannedInput,
     };
+
+    fn pcm_tracks() -> Vec<[[i16; 2]; 480]> {
+        vec![
+            [[1000, -1000]; 480],
+            [[2000, -2000]; 480],
+            [[3000, -3000]; 480],
+        ]
+    }
 
     fn extra(kind: &str, name: &str) -> crate::capture::AudioDevice {
         crate::capture::AudioDevice {
             kind: kind.to_string(),
             name: name.to_string(),
         }
+    }
+
+    #[test]
+    fn mic_gain_scales_rounds_symmetrically_and_saturates() {
+        for sample in [i16::MIN, -12345, 0, 12345, i16::MAX] {
+            assert_eq!(scale_mic_sample(sample, 0), 0);
+            assert_eq!(scale_mic_sample(sample, 100), sample);
+        }
+        assert_eq!(scale_mic_sample(1000, 50), 500);
+        assert_eq!(scale_mic_sample(-1000, 50), -500);
+        assert_eq!(scale_mic_sample(1000, 150), 1500);
+        assert_eq!(scale_mic_sample(-1000, 150), -1500);
+        assert_eq!(scale_mic_sample(1000, 200), 2000);
+        assert_eq!(scale_mic_sample(-1000, 200), -2000);
+        assert_eq!(scale_mic_sample(3, 50), 2);
+        assert_eq!(scale_mic_sample(-3, 50), -2);
+        assert_eq!(scale_mic_sample(1, 50), 1);
+        assert_eq!(scale_mic_sample(-1, 50), -1);
+        assert_eq!(scale_mic_sample(1, 49), 0);
+        assert_eq!(scale_mic_sample(-1, 49), 0);
+        assert_eq!(scale_mic_sample(30000, 200), i16::MAX);
+        assert_eq!(scale_mic_sample(-30000, 200), i16::MIN);
+        assert_eq!(scale_mic_sample(i16::MAX, 200), i16::MAX);
+        assert_eq!(scale_mic_sample(i16::MIN, 200), i16::MIN);
+    }
+
+    #[test]
+    fn mic_gain_routes_only_to_the_primary_microphone() {
+        let mut mic_only = vec![[[1000_i16, -1000]; 480]];
+        apply_mic_volume(&mut mic_only, false, true, 50);
+        assert!(mic_only[0].iter().all(|frame| *frame == [500, -500]));
+
+        let mut routed = pcm_tracks();
+        let before = routed.clone();
+        apply_mic_volume(&mut routed, true, true, 50);
+        assert_eq!(routed[0], before[0]);
+        assert!(routed[1].iter().all(|frame| *frame == [1000, -1000]));
+        assert_eq!(routed[2], before[2]);
+    }
+
+    #[test]
+    fn mic_gain_does_nothing_when_the_microphone_is_off() {
+        let mut pcm = pcm_tracks();
+        let before = pcm.clone();
+        apply_mic_volume(&mut pcm, true, false, 0);
+        apply_mic_volume(&mut pcm, false, false, 200);
+        assert_eq!(pcm, before);
+    }
+
+    #[test]
+    fn peak_level_uses_both_stereo_channels_and_normalizes_i16_min() {
+        assert_eq!(peak_level(&[[0, 0]]), 0.0);
+        assert_eq!(peak_level(&[[i16::MIN, 0]]), 1.0);
+        assert_eq!(peak_level(&[[0, i16::MIN]]), 1.0);
+        assert_eq!(peak_level(&[[16384, 0], [0, -16384]]), 0.5);
+        assert!(peak_level(&[[i16::MAX, i16::MIN]]).is_finite());
+    }
+
+    #[test]
+    fn microphone_test_precancelled_returns_before_opening_a_device() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut called = false;
+        let result = microphone_test("__zp_test_no_such_microphone__", &cancel, |_| called = true);
+        assert_eq!(result.err().unwrap().to_string(), "Canceled");
+        assert!(!called);
     }
 
     #[test]

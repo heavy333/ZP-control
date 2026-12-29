@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+#[path = "sequence_render.rs"]
+mod sequence_render;
+pub use sequence_render::SequencePart;
 pub const MIB: u64 = 1024 * 1024;
 // Only local, self-contained media. Block manifests and network-backed inputs.
 const FORMATS:&str="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,ogg,mpeg,mpegts,mpegvideo,m4v,h264,hevc,av1,ivf,mxf,nut,dv,rm,gif,apng,webp_pipe,png_pipe,jpeg_pipe,bmp_pipe,tiff_pipe,avif,ico,image2,jpegxl_pipe";
@@ -281,7 +284,7 @@ impl Info {
         let start = o.start.clamp(0., self.duration);
         let end = o.end.unwrap_or(self.duration).clamp(0., self.duration);
         let length = end - start;
-        ensure!(length >= 0.05, "Choose a longer time range.");
+        ensure!(length + 1e-9 >= 0.05, "Choose a longer time range.");
         let mut tracks: Vec<_> = self
             .audio
             .iter()
@@ -306,7 +309,11 @@ impl Info {
         tracks.retain(|&id| o.volume(id) > 0);
         let unity = tracks.iter().all(|&id| o.volume(id) == 100);
         let (size, mut height, fps) = match o.preset.as_str() {
-            "original" => (0., self.width.min(self.height), self.fps),
+            "original" => (
+                if o.export_only { 0. } else { 95. },
+                self.width.min(self.height),
+                self.fps,
+            ),
             "high" => (0., 1440, 60.),
             "balanced" | "discord" => (95., 1080, 60.),
             "compact" => (50., 720, 60.),
@@ -336,7 +343,7 @@ impl Info {
             }
         }
         let scale = (height as f64 / self.width.min(self.height) as f64).min(1.0);
-        let even = |x: u32| 2 * ((x as f64 * scale / 2.) as u32).max(1);
+        let even = |x: u32| 2 * ((x as f64 * scale / 2.).floor() as u32).max(1);
         let (w, h) = (even(self.width), even(self.height));
         let cap = match o.preset.as_str() {
             "custom" => o.kbps.unwrap_or(15000).clamp(100, 150000),
@@ -349,7 +356,7 @@ impl Info {
                     .max(1000.) as u32
             }
         };
-        let kbps = if size > 0. { cap.min(available) } else { cap };
+        let kbps = if size > 0. && o.preset != "original" { cap.min(available) } else { cap };
         let fits = size == 0. || self.size as f64 <= size * MIB as f64;
         let trimmed = start > 0.001 || end < self.duration - 0.001;
         let keep_video = self.video == "h264"
@@ -361,6 +368,7 @@ impl Info {
             && (o.preset != "custom" || self.size as f64 * 8. / length / 1000. <= cap as f64)
             && !o.force;
         let copy = !trimmed
+            && fits
             && tracks.len() == self.audio.len()
             && unity
             && !o.force
@@ -370,6 +378,7 @@ impl Info {
                     && self.audio.len() <= 1
                     && self.audio.iter().all(|a| a.codec == "aac")));
         let keep_audio = o.preset == "original"
+            && fits
             && !trimmed
             && !o.force
             && unity
@@ -598,6 +607,8 @@ impl Tools {
             "file",
             "-format_whitelist",
             FORMATS,
+            "-threads",
+            "1",
             "-i",
         ])
         .arg(input)
@@ -688,21 +699,18 @@ impl Tools {
         };
         let mut kbps = p.kbps;
         let mut keep = p.keep_video;
-        for _ in 0..5 {
+        let mut size_retry = false;
+        let mut width = p.w;
+        let mut height = p.h;
+        for attempt in 0..6 {
             cancelled(cancel)?;
             let tmp = Temp(out.with_file_name(format!(".zipline-{}.mp4", Uuid::new_v4())));
             let mut c = self.ffmpeg();
-            c.args([
-                "-progress",
-                "pipe:1",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                FORMATS,
-            ]);
+            c.args(["-progress", "pipe:1"]);
             if p.start > 0. {
                 c.arg("-ss").arg(p.start.to_string());
             }
+            c.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-threads", "2"]);
             c.arg("-i")
                 .arg(file)
                 .arg("-t")
@@ -718,11 +726,11 @@ impl Tools {
                     String::new()
                 };
                 c.arg("-vf").arg(format!(
-                    "scale={}:{}:flags=lanczos,setsar=1{fps},format=yuv420p",
-                    p.w, p.h
+                    "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,setsar=1{fps},format=yuv420p",
+                    width, height, width, height
                 ));
                 c.args(["-c:v", &encoder]);
-                if o.preset == "original" {
+                if o.preset == "original" && !size_retry {
                     // A quiet section can make the source average far too low for a busy cut.
                     match encoder.as_str() {
                         "h264_nvenc" => {
@@ -739,9 +747,9 @@ impl Tools {
                     c.arg("-b:v")
                         .arg(format!("{kbps}k"))
                         .arg("-maxrate")
-                        .arg(format!("{}k", kbps * 112 / 100))
+                        .arg(format!("{}k", kbps.saturating_mul(112) / 100))
                         .arg("-bufsize")
-                        .arg(format!("{}k", kbps * 17 / 10));
+                        .arg(format!("{}k", kbps.saturating_mul(17) / 10));
                     if encoder == "libx264" {
                         c.args(["-preset", "veryfast", "-threads", "4"]);
                     }
@@ -749,7 +757,7 @@ impl Tools {
             }
             if p.tracks.is_empty() {
                 c.arg("-an");
-            } else if p.keep_audio {
+            } else if p.keep_audio && !size_retry {
                 c.arg("-map")
                     .arg(format!("0:{}", p.tracks[0]))
                     .args(["-c:a", "copy"]);
@@ -794,15 +802,39 @@ impl Tools {
             let verify = self.probe(&tmp.0, cancel)?;
             ensure!(
                 verify.video == "h264"
+                    && verify.width == width
+                    && verify.height == height
                     && verify.audio.len() == usize::from(!p.tracks.is_empty())
+                    && verify.audio.iter().all(|track| {
+                        if p.keep_audio && !size_retry {
+                            track.codec == "aac"
+                        } else {
+                            track.codec == "aac" && track.channels == 2
+                        }
+                    })
                     && verify.duration >= (p.length - 0.7).max(0.01),
                 "Rendered file failed verification."
             );
             if p.target > 0. && verify.size as f64 > p.target * MIB as f64 {
                 keep = false;
-                kbps = (kbps as f64 * p.target * MIB as f64 / verify.size as f64 * 0.91) as u32;
-                if kbps < 160 {
-                    break;
+                let first_retry = !size_retry;
+                size_retry = true;
+                let audio_kbps = if p.tracks.is_empty() { 0. } else { p.audio_kbps as f64 };
+                let target_kbps = (p.target * MIB as f64 * 8. / p.length / 1000.
+                    - audio_kbps).max(1.);
+                let measured_kbps = (verify.size as f64 * 8. / p.length / 1000.
+                    - audio_kbps).max(1.);
+                kbps = if first_retry {
+                    (target_kbps * 0.91) as u32
+                } else {
+                    (kbps as f64 * target_kbps / measured_kbps * 0.95) as u32
+                };
+                if kbps < 160 || attempt >= 3 {
+                    if width <= 320 || height <= 180 || attempt >= 5 { break; }
+                    let scale = 0.75_f64;
+                    width = ((width as f64 * scale) as u32) & !1;
+                    height = ((height as f64 * scale) as u32) & !1;
+                    kbps = (kbps as f64 * scale * scale).max(160.) as u32;
                 }
                 continue;
             }
@@ -881,7 +913,7 @@ impl Tools {
                 render(destination, &mut created)?;
                 return Ok(true);
             }
-            if !self.mix_for_upload(file, destination, cancel)? {
+            if !self.mix_for_upload_inner(file, destination, cancel, false)? {
                 cancelled(cancel)?;
                 return Ok(false);
             }
@@ -909,6 +941,17 @@ impl Tools {
         destination: &Path,
         cancel: &Cancel,
     ) -> Result<bool> {
+        self.mix_for_upload_inner(file, destination, cancel, true)
+    }
+
+    fn mix_for_upload_inner(
+        &self,
+        file: &Path,
+        destination: &Path,
+        cancel: &Cancel,
+        enforce_cap: bool,
+    ) -> Result<bool> {
+        const LIMIT: u64 = 95 * MIB;
         cancelled(cancel)?;
         let info = self.probe(file, cancel)?;
         ensure!(
@@ -918,6 +961,39 @@ impl Tools {
                 && info.height > 0,
             "No readable video duration or dimensions."
         );
+        let render_capped = || -> Result<bool> {
+            cancelled(cancel)?;
+            ensure!(!destination.try_exists()?, "Destination already exists.");
+            let mut created = false;
+            let result = (|| -> Result<bool> {
+                let output = self.render(
+                    file,
+                    destination,
+                    &Options {
+                        preset: "original".into(),
+                        encoder: "auto".into(),
+                        force: true,
+                        ..Default::default()
+                    },
+                    cancel,
+                    |_| {},
+                )?;
+                created = true;
+                ensure!(
+                    output.bytes > 0 && output.bytes <= LIMIT,
+                    "Upload mix failed verification."
+                );
+                cancelled(cancel)?;
+                Ok(true)
+            })();
+            if result.is_err() && created {
+                let _ = fs::remove_file(destination);
+            }
+            result
+        };
+        if enforce_cap && info.size > LIMIT {
+            return render_capped();
+        }
         if info.audio.len() <= 1 {
             return Ok(false);
         }
@@ -925,7 +1001,7 @@ impl Tools {
         let tmp = Temp(destination.with_file_name(format!(".zipline-{}.mp4", Uuid::new_v4())));
         let filter = stereo_mix(info.audio.iter().map(|a| (a.index, 100)));
         let mut c = self.ffmpeg();
-        c.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-i"])
+        c.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS, "-threads", "1", "-i"])
             .arg(file)
             .arg("-map")
             .arg(format!("0:{}", info.vindex))
@@ -965,6 +1041,10 @@ impl Tools {
                 && verify.duration >= (info.duration - 0.7).max(0.01),
             "Upload mix failed verification."
         );
+        if enforce_cap && verify.size > LIMIT {
+            drop(tmp);
+            return render_capped();
+        }
         cancelled(cancel)?;
         ensure!(!destination.try_exists()?, "Destination already exists.");
         if fs::hard_link(&tmp.0, destination).is_err() {
@@ -1173,7 +1253,7 @@ mod tests {
         o.start = 5.;
         o.end = Some(15.);
         let cut = i.plan(&o)?;
-        assert_eq!((cut.target, cut.w, cut.h, cut.fps), (0., 3840, 2160, 120.));
+        assert_eq!((cut.target, cut.w, cut.h, cut.fps), (95., 3840, 2160, 120.));
         assert!(!cut.copy && !cut.keep_video && !cut.keep_audio);
         assert!(cut.estimate > 95 * MIB);
         Ok(())
@@ -1416,6 +1496,16 @@ mod tests {
         let src = dir.join(format!("{tracks}-tracks.mp4"));
         let cancel = Cancel::default();
         let tools = Tools::from_dir(Path::new(""));
+        if tracks == 0 {
+            let mut c = tools.ffmpeg();
+            c.args([
+                "-f", "lavfi", "-i", "testsrc2=s=64x64:r=10:d=2", "-an", "-c:v",
+                "libx264", "-preset", "ultrafast", "-n",
+            ])
+            .arg(&src);
+            run(c, 60, &cancel, |_| {})?;
+            return Ok(src);
+        }
         let mut c = tools.ffmpeg();
         c.args([
             "-f",
@@ -1832,6 +1922,33 @@ mod tests {
         let levels = tone_levels(&tools, &out, 3, &cancel)?;
         assert!(levels[0] > 16. && levels[2] > 16.);
         assert!(levels[1] < 1., "silent source track became audible");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_upload_oversized_sources_are_rendered_under_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancel::default();
+        let tools = Tools::from_dir(Path::new(""));
+        for tracks in 0..=2 {
+            let active: Vec<_> = (0..tracks).collect();
+            let src = synthetic_tracks(dir.path(), tracks, &active)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&src)?
+                .set_len(95 * MIB + 1)?;
+            let source_size = fs::metadata(&src)?.len();
+            let out = dir.path().join(format!("direct-oversized-{tracks}.mp4"));
+            assert!(tools.mix_for_upload(&src, &out, &cancel)?);
+            let saved = tools.probe(&out, &cancel)?;
+            assert!(saved.size > 0 && saved.size <= 95 * MIB);
+            assert_eq!(saved.audio.len(), usize::from(tracks > 0));
+            assert!(saved
+                .audio
+                .iter()
+                .all(|track| track.codec == "aac" && track.channels == 2));
+            assert_eq!(fs::metadata(&src)?.len(), source_size);
+        }
         Ok(())
     }
 

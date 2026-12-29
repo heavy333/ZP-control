@@ -5,6 +5,8 @@ use crate::{
     media::{Cancel, Options, Temp, Tools},
 };
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(windows)]
+use base64::Engine as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -367,6 +369,7 @@ pub struct Core {
     pub workers: Mutex<HashMap<String, Cancel>>,
     pub pumping: AtomicBool,
     pub capture: Mutex<Option<Capture>>,
+    pub(crate) mic_test: Mutex<Option<(String, Cancel)>>,
     pub(crate) replay_save: Mutex<()>,
     pub(crate) playback: Mutex<Option<Playback>>,
     audio_reads: Mutex<HashMap<String, Cancel>>,
@@ -378,6 +381,26 @@ pub struct Core {
     pub key_error: Mutex<String>,
     pub closing: AtomicBool,
 }
+
+pub(crate) struct MicTest {
+    key: String,
+    device: String,
+    cancel: Cancel,
+}
+
+struct MicTestGuard<'a> {
+    core: &'a Core,
+    key: String,
+}
+impl Drop for MicTestGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.core.mic_test.lock();
+        if active.as_ref().is_some_and(|(key, _)| key == &self.key) {
+            *active = None;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AutoReplay {
@@ -444,6 +467,15 @@ fn audio_key(key: &str) -> Result<&str> {
     Ok(key)
 }
 
+fn mic_test_key(v: &Value) -> Result<&str> {
+    let key = v
+        .get("key")
+        .and_then(Value::as_str)
+        .context("Invalid microphone test key.")?;
+    Uuid::parse_str(key).context("Invalid microphone test key.")?;
+    Ok(key)
+}
+
 fn defaults() -> Value {
     json!({"server":"","cdn":"","chunk":8,"tray":true,
        "autoUpdate":true,"notify":true,"replaySound":true,"replayHud":true,"hover":true,"copy":"normal","context":false,"watch":"","local":false,"preset":"discord","encoder":"auto",
@@ -451,7 +483,7 @@ fn defaults() -> Value {
        "libraryKey":"Ctrl+Shift+L","pasteKey":"Ctrl+Shift+U",
        "autoUpload":false,"removeAfterUpload":true,
        "autoReplay":{"enabled":false,"mode":"game","games":[],"sound":true,"mic":true},
-       "profiles":[],"capture":{"height":1080,"fps":60,"mbps":14,"seconds":30,"system":true,"mic":true,"extraAudio":[],"game":"","cursor":true,"encoder":"auto","gameOnly":false}})
+       "profiles":[],"capture":{"height":1080,"fps":60,"mbps":14,"seconds":30,"system":true,"mic":true,"micVolume":100,"extraAudio":[],"game":"","cursor":true,"encoder":"auto","gameOnly":false}})
 }
 impl Core {
     pub fn new(home: PathBuf, videos: PathBuf, tools: Tools, event: Events) -> Result<Arc<Self>> {
@@ -485,6 +517,12 @@ impl Core {
                     if let Some(saved) = v.as_object() {
                         let capture = prefs["capture"].as_object_mut().unwrap();
                         for (key, value) in saved {
+                            if key == "micVolume" {
+                                if value.as_u64().is_some_and(|volume| volume <= 200) {
+                                    capture.insert(key.clone(), value.clone());
+                                }
+                                continue;
+                            }
                             if key == "extraAudio" {
                                 if serde_json::from_value::<Vec<crate::capture::AudioDevice>>(value.clone())
                                     .is_ok_and(|extras| crate::capture::validate_extra_audio(&extras).is_ok())
@@ -574,6 +612,7 @@ impl Core {
             workers: Default::default(),
             pumping: AtomicBool::new(false),
             capture: Mutex::new(None),
+            mic_test: Default::default(),
             replay_save: Default::default(),
             playback: Default::default(),
             audio_reads: Default::default(),
@@ -977,6 +1016,12 @@ impl Core {
                         .context("Invalid extra audio devices.")?;
                     crate::capture::validate_extra_audio(&extras)?;
                 }
+                if let Some(raw) = capture.get("micVolume") {
+                    ensure!(
+                        raw.as_u64().is_some_and(|volume| volume <= 200),
+                        "Microphone volume must be an integer from 0 to 200."
+                    );
+                }
             }
         }
         let _g = self.config_lock.lock();
@@ -1000,13 +1045,23 @@ impl Core {
                 };
                 if std::mem::discriminant(old) == std::mem::discriminant(value) {
                     if k == "capture"
-                        && value.as_object().is_some_and(|capture| !capture.contains_key("extraAudio"))
+                        && value.as_object().is_some_and(|capture| {
+                            !capture.contains_key("extraAudio") || !capture.contains_key("micVolume")
+                        })
                     {
                         let mut capture = value.clone();
-                        capture["extraAudio"] = old
-                            .get("extraAudio")
-                            .cloned()
-                            .unwrap_or_else(|| json!([]));
+                        if capture.get("extraAudio").is_none() {
+                            capture["extraAudio"] = old
+                                .get("extraAudio")
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                        }
+                        if capture.get("micVolume").is_none() {
+                            capture["micVolume"] = old
+                                .get("micVolume")
+                                .cloned()
+                                .unwrap_or_else(|| json!(100));
+                        }
                         *old = capture;
                     } else {
                         *old = value.clone()
@@ -1043,6 +1098,78 @@ impl Core {
         (self.event)("preferences", Value::Null);
         Ok(())
     }
+
+    pub(crate) fn cancel_mic_test(&self) {
+        let active = self.mic_test.lock().take();
+        if let Some((_, cancel)) = active {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // Reserve in IPC order, before spawning the worker. A fast Cancel or a
+    // switch to another input must also cancel a test that hasn't opened yet.
+    pub(crate) fn reserve_mic_test(&self, v: &Value) -> Result<MicTest> {
+        let key = mic_test_key(v)?;
+        let device = v
+            .get("device")
+            .and_then(Value::as_str)
+            .context("Invalid microphone device.")?;
+        ensure!(device.is_empty() || !device.trim().is_empty(), "Invalid microphone device.");
+        ensure!(!self.closing.load(Ordering::Acquire), "App is closing.");
+
+        let cancel = Cancel::default();
+        {
+            let capture = self.capture.try_lock().context("Capture is busy. Try again.")?;
+            ensure!(capture.is_none(), "Stop capture before testing the microphone.");
+            let mut active = self.mic_test.lock();
+            ensure!(active.is_none(), "Microphone test already running.");
+            ensure!(!self.closing.load(Ordering::Acquire), "App is closing.");
+            *active = Some((key.to_owned(), cancel.clone()));
+        }
+        Ok(MicTest {
+            key: key.to_owned(),
+            device: device.to_owned(),
+            cancel,
+        })
+    }
+
+    pub(crate) fn run_mic_test(&self, test: MicTest) -> Result<Value> {
+        let MicTest { key, device, cancel } = test;
+        let _guard = MicTestGuard { core: self, key: key.clone() };
+        ensure!(
+            !cancel.load(Ordering::Relaxed) && !self.closing.load(Ordering::Acquire),
+            "Microphone test canceled."
+        );
+
+        #[cfg(windows)]
+        let pcm = crate::audio::microphone_test(&device, &cancel, |peak| {
+            if !cancel.load(Ordering::Relaxed)
+                && !self.closing.load(Ordering::Acquire)
+                && peak.is_finite()
+            {
+                (self.event)("micLevel", json!({"key": key, "peak": peak.clamp(0.0, 1.0)}));
+            }
+        })?;
+        #[cfg(windows)]
+        {
+            ensure!(
+                !cancel.load(Ordering::Relaxed) && !self.closing.load(Ordering::Acquire),
+                "Microphone test canceled."
+            );
+            ensure!(pcm.len() == 960_000, "Invalid microphone test audio length.");
+            Ok(json!({
+                "pcm": base64::engine::general_purpose::STANDARD.encode(&pcm),
+                "rate": 48000,
+                "channels": 2
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = device;
+            bail!("Microphone test requires Windows.")
+        }
+    }
+
     pub fn drop_playback(&self, key: Option<&str>) {
         let mut slot = self.playback.lock();
         if let Some(active) = slot.take_if(|p| key.is_none_or(|k| p.key == k)) {
@@ -1473,6 +1600,18 @@ impl Core {
             "audioDevices" => crate::audio::devices(),
             #[cfg(not(windows))]
             "audioDevices" => Ok(json!({"inputs":[], "outputs":[]})),
+            "testMicrophone" => self.run_mic_test(self.reserve_mic_test(&v)?),
+            "cancelMicrophoneTest" => {
+                let key = mic_test_key(&v)?;
+                let active = self
+                    .mic_test
+                    .lock()
+                    .take_if(|(active, _)| active.as_str() == key);
+                if let Some((_, cancel)) = active {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(Value::Null)
+            }
             "encoders" => Ok(json!(self.tools.encoders())),
             "preparePlayback" => self.prepare_playback(&v),
             "dropPlayback" => {
@@ -1919,6 +2058,190 @@ mod tests {
         let restored = app(d.path())?;
         assert_eq!(restored.data.lock().settings["capture"]["mic"], json!(false));
         assert_eq!(restored.data.lock().settings["autoReplay"]["mic"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn mic_volume_defaults_persists_and_recovers_invalid_saved_values() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        assert_eq!(core.data.lock().settings["capture"]["micVolume"], json!(100));
+        for volume in [0, 100, 200] {
+            let mut capture = core.data.lock().settings["capture"].clone();
+            capture["micVolume"] = json!(volume);
+            core.update_settings(&json!({"capture":capture}))?;
+            assert_eq!(core.data.lock().settings["capture"]["micVolume"], json!(volume));
+            let saved: Value = serde_json::from_slice(&fs::read(core.home.join("library.json"))?)?;
+            assert_eq!(saved["settings"]["capture"]["micVolume"], json!(volume));
+        }
+        drop(core);
+
+        let library = d.path().join("data").join("library.json");
+        for saved in [
+            json!({"settings":{"capture":{}}}),
+            json!({"settings":{"capture":{"micVolume":null}}}),
+            json!({"settings":{"capture":{"micVolume":true}}}),
+            json!({"settings":{"capture":{"micVolume":"100"}}}),
+            json!({"settings":{"capture":{"micVolume":100.0}}}),
+            json!({"settings":{"capture":{"micVolume":-1}}}),
+            json!({"settings":{"capture":{"micVolume":201}}}),
+        ] {
+            fs::write(&library, serde_json::to_vec(&saved)?)?;
+            let core = app(d.path())?;
+            assert_eq!(core.data.lock().settings["capture"]["micVolume"], json!(100));
+        }
+        for volume in [0, 100, 200] {
+            fs::write(
+                &library,
+                serde_json::to_vec(&json!({"settings":{"capture":{"micVolume":volume}}}))?,
+            )?;
+            let core = app(d.path())?;
+            assert_eq!(core.data.lock().settings["capture"]["micVolume"], json!(volume));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mic_volume_rejects_invalid_updates_and_partial_capture_preserves_it() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let mut capture = core.data.lock().settings["capture"].clone();
+        capture["micVolume"] = json!(0);
+        core.update_settings(&json!({"capture":capture}))?;
+        let before = core.data.lock().settings.clone();
+        let disk = fs::read(core.home.join("library.json"))?;
+        for raw in [
+            json!(null),
+            json!(true),
+            json!("100"),
+            json!(100.0),
+            json!(-1),
+            json!(201),
+            json!([]),
+        ] {
+            let mut capture = before["capture"].clone();
+            capture["micVolume"] = raw;
+            assert!(core.update_settings(&json!({"capture":capture})).is_err());
+            assert_eq!(core.data.lock().settings, before);
+            assert_eq!(fs::read(core.home.join("library.json"))?, disk);
+        }
+
+        let mut partial = before["capture"].clone();
+        partial.as_object_mut().unwrap().remove("micVolume");
+        partial["mic"] = json!(false);
+        core.update_settings(&json!({"capture":partial}))?;
+        assert_eq!(core.data.lock().settings["capture"]["micVolume"], json!(0));
+        assert_eq!(core.data.lock().settings["capture"]["mic"], json!(false));
+        drop(core);
+        let restored = app(d.path())?;
+        assert_eq!(restored.data.lock().settings["capture"]["micVolume"], json!(0));
+        assert_eq!(restored.data.lock().settings["capture"]["mic"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_ipc_rejects_invalid_closing_and_active_requests() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let key = Uuid::new_v4().to_string();
+        for request in [
+            json!({"key":null,"device":"mic"}),
+            json!({"key":"not-a-uuid","device":"mic"}),
+            json!({"key":key.clone(),"device":null}),
+            json!({"key":key.clone(),"device":" "}),
+            json!({"key":key.clone()}),
+        ] {
+            assert!(core.handle("testMicrophone", request).is_err());
+        }
+        assert!(core.mic_test.lock().is_none());
+
+        core.closing.store(true, Ordering::Release);
+        let error = core
+            .handle("testMicrophone", json!({"key":42,"device":"mic"}))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid microphone test key.");
+        assert!(core
+            .handle("testMicrophone", json!({"key":key.clone(),"device":"mic"}))
+            .is_err());
+        assert!(core.mic_test.lock().is_none());
+
+        core.closing.store(false, Ordering::Release);
+        let active_key = Uuid::new_v4().to_string();
+        let active_cancel = Cancel::default();
+        *core.mic_test.lock() = Some((active_key, active_cancel.clone()));
+        assert!(core
+            .handle(
+                "testMicrophone",
+                json!({"key":Uuid::new_v4().to_string(),"device":"mic"}),
+            )
+            .is_err());
+        assert!(!active_cancel.load(Ordering::Relaxed));
+        assert!(core.mic_test.lock().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_before_worker_starts_never_opens_a_microphone() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let request = json!({"key":Uuid::new_v4().to_string(),"device":"test microphone"});
+        let pending = core.reserve_mic_test(&request)?;
+        core.handle("cancelMicrophoneTest", request)?;
+        let next = core.reserve_mic_test(&json!({"key":Uuid::new_v4().to_string(),"device":""}))?;
+        let error = core.run_mic_test(pending).unwrap_err();
+        assert_eq!(error.to_string(), "Microphone test canceled.");
+        assert_eq!(core.mic_test.lock().as_ref().unwrap().0, next.key);
+        core.cancel_mic_test();
+        assert!(next.cancel.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_cancel_is_key_scoped_and_idempotent() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let key = Uuid::new_v4().to_string();
+        let cancel = Cancel::default();
+        *core.mic_test.lock() = Some((key.clone(), cancel.clone()));
+        core.handle(
+            "cancelMicrophoneTest",
+            json!({"key":Uuid::new_v4().to_string()}),
+        )?;
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(core.mic_test.lock().is_some());
+        core.handle("cancelMicrophoneTest", json!({"key":key.clone()}))?;
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(core.mic_test.lock().is_none());
+        core.handle("cancelMicrophoneTest", json!({"key":key.clone()}))?;
+        for request in [json!(null), json!({"key":42}), json!({"key":"bad"})] {
+            assert!(core.handle("cancelMicrophoneTest", request).is_err());
+        }
+
+        let new_key = Uuid::new_v4().to_string();
+        *core.mic_test.lock() = Some((new_key.clone(), Cancel::default()));
+        drop(MicTestGuard {
+            core: core.as_ref(),
+            key: Uuid::new_v4().to_string(),
+        });
+        assert_eq!(core.mic_test.lock().as_ref().unwrap().0, new_key);
+        core.cancel_mic_test();
+        assert!(core.mic_test.lock().is_none());
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn microphone_test_non_windows_cleans_up_without_audio() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let error = core
+            .handle(
+                "testMicrophone",
+                json!({"key":Uuid::new_v4().to_string(),"device":"mic"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Microphone test requires Windows.");
+        assert!(core.mic_test.lock().is_none());
         Ok(())
     }
 
@@ -2716,6 +3039,7 @@ mod tests {
         assert_eq!(settings["capture"]["fps"], json!(30));
         assert_eq!(settings["capture"]["game"], json!("Saved game"));
         assert_eq!(settings["capture"]["mic"], json!(true));
+        assert_eq!(settings["capture"]["micVolume"], json!(100));
         Ok(())
     }
     #[test]
