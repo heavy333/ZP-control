@@ -222,12 +222,13 @@ impl Input {
     }
 }
 
-struct ComApartment;
+// CoUninitialize must run on the same thread as the matching CoInitializeEx.
+struct ComApartment(std::marker::PhantomData<*mut ()>);
 impl ComApartment {
     fn new() -> Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
-            .context("Windows couldn't prepare game audio. Restart ZP control and try again.")?;
-        Ok(Self)
+            .context("Windows couldn't initialize game audio")?;
+        Ok(Self(std::marker::PhantomData))
     }
 }
 impl Drop for ComApartment {
@@ -252,14 +253,12 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Handler_Impl {
 }
 
 struct ProcessCapture {
-    // Release the capture interface before its client and the COM apartment.
+    // Release the capture interface before its client.
     capture: IAudioCaptureClient,
     client: IAudioClient,
-    _com: ComApartment,
 }
 impl ProcessCapture {
     fn open(pid: u32) -> Result<Self> {
-        let com = ComApartment::new()?;
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -325,11 +324,7 @@ impl ProcessCapture {
         .context("Windows couldn't set up game audio. Check your Windows Sound settings.")?;
         let capture = unsafe { client.GetService::<IAudioCaptureClient>() }
             .context("ZP control couldn't access game audio. Select the game window again.")?;
-        let result = Self {
-            capture,
-            client,
-            _com: com,
-        };
+        let result = Self { capture, client };
         unsafe { result.client.Start() }.context("Couldn't record game audio. Check that the game is still running.")?;
         Ok(result)
     }
@@ -584,6 +579,24 @@ fn resolve_inputs<T>(
     Ok(planned)
 }
 
+struct AudioInputs {
+    streams: Vec<Input>,
+    // Fields drop in declaration order. Release every stream before leaving COM.
+    _com: Option<ComApartment>,
+}
+
+impl AudioInputs {
+    fn new(game_pid: Option<u32>) -> Result<Self> {
+        // CPAL's first device lookup can initialize an STA. Establish the MTA
+        // for process loopback first. CPAL supports an existing MTA.
+        let com = game_pid.map(|_| ComApartment::new()).transpose()?;
+        Ok(Self {
+            streams: Vec::new(),
+            _com: com,
+        })
+    }
+}
+
 fn open_inputs(
     system: bool,
     mic: bool,
@@ -591,11 +604,12 @@ fn open_inputs(
     mic_device: &str,
     output_device: &str,
     extra_audio: &[crate::capture::AudioDevice],
-) -> Result<Vec<Input>> {
+) -> Result<AudioInputs> {
+    let mut inputs = AudioInputs::new(game_pid)?;
     let host = cpal::default_host();
     let mut catalog = DeviceCatalog::default();
     // Resolve every route before starting any stream. If a later open fails,
-    // this vector drops all streams that were already opened.
+    // the session drops all streams that were already opened.
     let planned = resolve_inputs(
         system,
         mic,
@@ -607,11 +621,11 @@ fn open_inputs(
         |direction, name| catalog.take(&host, direction, name),
     )?;
     let tracks = planned.len();
-    let mut inputs = Vec::with_capacity(tracks);
+    inputs.streams.reserve(tracks);
     for (index, input) in planned.into_iter().enumerate() {
         let opened = match input {
             PlannedInput::Process(pid) => Input::open_process(pid).with_context(|| {
-                format!("Couldn't open game audio on track {} of {}.", index + 1, tracks)
+                format!("Couldn't open game audio on track {} of {}", index + 1, tracks)
             }),
             PlannedInput::Cpal {
                 loopback,
@@ -619,14 +633,14 @@ fn open_inputs(
                 device,
             } => Input::open(loopback, device).with_context(|| {
                 format!(
-                    "Couldn't open audio device '{}' on track {} of {}.",
+                    "Couldn't open audio device '{}' on track {} of {}",
                     name,
                     index + 1,
                     tracks
                 )
             }),
         };
-        inputs.push(opened?);
+        inputs.streams.push(opened?);
     }
     Ok(inputs)
 }
@@ -724,7 +738,7 @@ pub fn feed(
     validate_track_count(system, mic, extra_audio.len())?;
     let (ready, rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
-        let mut inputs = match open_inputs(
+        let mut session = match open_inputs(
             system,
             mic,
             game_pid,
@@ -738,9 +752,10 @@ pub fn feed(
                 return;
             }
         };
+        let inputs = &mut session.streams;
         // Poll every process source before clearing any queue so all tracks
         // discard the same startup interval.
-        for input in &inputs {
+        for input in inputs.iter() {
             if let Source::Process(process) = &input.source {
                 if let Err(e) = process.poll(&input.queue) {
                     let _ = ready.send(Err(format!("{e:#}")));
@@ -748,7 +763,7 @@ pub fn feed(
                 }
             }
         }
-        for input in &inputs {
+        for input in inputs.iter() {
             input.queue.lock().clear();
         }
         let synchronized = Instant::now();
@@ -810,9 +825,10 @@ pub fn microphone_test(
     mut level: impl FnMut(f32),
 ) -> Result<Vec<u8>> {
     cancelled(cancel)?;
-    let mut input = open_inputs(false, true, None, device, "", &[])?
-        .into_iter()
-        .next()
+    let mut session = open_inputs(false, true, None, device, "", &[])?;
+    let input = session
+        .streams
+        .first_mut()
         .context("The microphone didn't open.")?;
     input.queue.lock().clear();
     let mut pcm = [[0_i16; 2]; 480];
@@ -853,12 +869,73 @@ pub fn microphone_test(
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
     use super::{
         apply_mic_volume, claim_endpoint, exact_device, interleave, microphone_test, peak_level,
         resolve_inputs, scale_mic_sample, selectable_names, validate_audio_route,
-        validate_track_count, Direction, PlannedInput,
+        validate_track_count, AudioInputs, Direction, PlannedInput,
     };
+    use anyhow::Result;
+    use win_api::Win32::{
+        Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        },
+    };
+
+    // Probe the actual Windows apartment without leaving an extra COM reference.
+    fn try_mode(mode: COINIT) -> windows_core::HRESULT {
+        let hr = unsafe { CoInitializeEx(None, mode) };
+        if hr.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        hr
+    }
+
+    #[test]
+    fn game_audio_owns_the_mta_before_the_first_device_lookup() -> Result<()> {
+        std::thread::spawn(|| {
+            let session = AudioInputs::new(Some(42))?;
+            // CPAL requests an STA on its first enumeration and accepts an
+            // existing MTA. No actual microphone or speaker needs to be opened.
+            assert_eq!(try_mode(COINIT_APARTMENTTHREADED), RPC_E_CHANGED_MODE);
+            assert_eq!(try_mode(COINIT_MULTITHREADED), S_FALSE);
+            drop(session);
+            assert_eq!(try_mode(COINIT_APARTMENTTHREADED), S_OK);
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    fn device_only_capture_leaves_the_thread_mode_to_cpal() -> Result<()> {
+        std::thread::spawn(|| {
+            let _session = AudioInputs::new(None)?;
+            assert_eq!(try_mode(COINIT_APARTMENTTHREADED), S_OK);
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[test]
+    fn failed_game_route_releases_only_its_own_com_reference() -> Result<()> {
+        std::thread::spawn(|| {
+            let outer = super::ComApartment::new()?;
+            // Fail during planning, before any stream can start.
+            let invalid = [extra("unknown", "Invalid device")];
+            let error = super::open_inputs(true, false, Some(42), "", "", &invalid)
+                .err()
+                .expect("invalid device was accepted");
+            assert!(error.to_string().contains("Unknown extra audio device"));
+            assert_eq!(try_mode(COINIT_MULTITHREADED), S_FALSE);
+            drop(outer);
+            assert_eq!(try_mode(COINIT_APARTMENTTHREADED), S_OK);
+            Ok(())
+        })
+        .join()
+        .unwrap()
+    }
 
     fn pcm_tracks() -> Vec<[[i16; 2]; 480]> {
         vec![
