@@ -40,6 +40,8 @@ Recent thumbnails stay in memory while the app refreshes the list. Disconnecting
 
 ## Delete a video
 
+If you move or delete a file in Explorer, return to **On this PC**. ZP control removes the old entry when it can read the folder and confirm the file is gone. Your Zipline copy and shared link stay intact. If the drive or folder is offline, the entry stays until ZP control can check it again.
+
 If both copies are linked, the dialog lists **This PC** and **Zipline**. Check the locations to remove. The current location starts checked. Check both to remove both copies. Clear both to disable Delete.
 
 Deleting a local video bypasses the Recycle Bin. Deleting the Zipline copy breaks the shared link. Check **Details** before confirming.

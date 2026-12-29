@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 #[path = "cloud_edit.rs"]
 mod cloud_edit;
+#[path = "local_index.rs"]
+mod local_index;
 
 pub fn uid() -> String {
     Uuid::new_v4().simple().to_string()
@@ -300,7 +302,7 @@ impl State {
                 "Choose a single local video.");
         }
         ensure!(!self.jobs.iter().any(|j| !j.finished() && (
-            local.as_ref().is_some_and(|f| j.file == f.file || j.library_id == f.id || j.output.as_ref() == Some(&f.file))
+            local.as_ref().is_some_and(|f| j.uses_local(f))
             || remote.as_ref().is_some_and(|key| j.scope == scope && j.remote.as_ref().is_some_and(|r| r.id == *key))
         )), "Finish or cancel transfers for this video before deleting it.");
         Ok(VideoTargets { scope, local, remote, compare_bytes })
@@ -866,6 +868,7 @@ impl Core {
         }
         let mut next = HashMap::new();
         let mut ready = Vec::new();
+        let mut scanned = Vec::new();
         let mut bad = String::new();
         {
             let mut last = self.ticker.lock();
@@ -874,6 +877,7 @@ impl Core {
                     bad = format!("Cannot read {}", dir.display());
                     continue;
                 };
+                scanned.push(dir);
                 for e in entries.flatten() {
                     let file = e.path();
                     if !is_media(&mime(&file)) || e.file_name().to_string_lossy().starts_with('.') {
@@ -911,6 +915,14 @@ impl Core {
         if !ready.is_empty() {
             self.ingest(ready, true, "")?;
         }
+        // Only check paths absent from a directory we actually scanned.
+        // One-off imports are checked on startup and when returning to the app.
+        let absent = {
+            let seen = self.ticker.lock();
+            self.local_candidates(|item| item.file.parent().is_some_and(|p| scanned.iter().any(|d| d == p))
+                && !seen.contains_key(&item.file))
+        };
+        self.reconcile_local(absent)?;
         Ok(())
     }
     pub fn start_background(self: &Arc<Self>) {
@@ -1268,6 +1280,19 @@ impl Core {
         let cloud = v["cloud"].as_bool().context("Select a file location.")?;
         let video = v["video"].as_bool().context("Select a file type.")?;
         let copies = if video { delete_copies(v)? } else { None };
+        if video && copies.is_none() {
+            // A stale local selection must never turn into a remote delete.
+            let scope = self.data.lock().scope();
+            let candidates = self.local_candidates(|item| if cloud {
+                item.share.as_ref().is_some_and(|(owner, remote)| owner == &scope &&
+                    id.strip_prefix("r-") == Some(remote.id.as_str()))
+            } else {
+                item.id == id
+            });
+            if self.reconcile_local(candidates)? && !cloud {
+                return Ok(json!({"missing": true}));
+            }
+        }
         let target = self.delete_target(id, cloud, video)?;
         let (local, remote, video_targets) = match &target {
             DeleteTarget::Video { targets, remote, .. } => (
@@ -1409,21 +1434,8 @@ impl Core {
                     }
                     result = format!("Deleted from Zipline. Check the local file and retry from Library. {e}");
                 } else {
-                    state.library.retain(|f| f.id != item.id);
-                    for j in &mut state.jobs {
-                        if j.output.as_ref() == Some(&item.file) {
-                            j.output = None;
-                        }
-                        if j.library_id == item.id || (j.file == item.file && j.mtime == item.created && j.size == item.size) {
-                            j.local_removed = true;
-                        }
-                    }
-                    if let Some(active) = self.playback.lock().take_if(|p| p.item == item.id) {
-                        active.cancel.store(true, Ordering::Relaxed);
-                    }
-                    if item.id.len() == 32 && item.id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        let _ = fs::remove_file(self.cache.join(format!("{}.jpg", item.id)));
-                    }
+                    state.forget_local(item);
+                    self.discard_local_preview(&item.id);
                 }
             }
             if let Err(e) = self.write_library(&serde_json::to_vec(&*state)?) {
@@ -1461,6 +1473,18 @@ impl Core {
             "scan" => {
                 self.scan()?;
                 Ok(self.model())
+            }
+            "refreshLocal" => {
+                let candidates = self.local_candidates(|item| v.is_null() || item.id == id);
+                self.reconcile_local(candidates)?;
+                if id.is_empty() {
+                    return Ok(Value::Null);
+                }
+                Ok(json!(match self.local(id) {
+                    Err(_) => "removed",
+                    Ok(item) if item.file.symlink_metadata().is_ok_and(|m| m.is_file()) => "present",
+                    Ok(_) => "unavailable",
+                }))
             }
             "cloud" => {
                 let _guard = self.config_lock.lock();
@@ -2722,6 +2746,141 @@ mod tests {
         assert!(core.local(id)?.share.is_some());
         assert_eq!(fs::read(path)?, b"second");
         assert_eq!(fs::read(original)?, b"source");
+        Ok(())
+    }
+
+    #[test]
+    fn external_delete_clears_one_import_and_its_preview_but_keeps_share() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let path = d.path().join("cropped.mp4");
+        let other = d.path().join("source.mp4");
+        fs::write(&path, "video")?;
+        fs::write(&other, "video")?;
+        let rows = core.ingest(vec![path.clone(), other.clone()], false, "")?;
+        let id = text(&rows[0], "id")?;
+        let preview = core.cache.join(format!("{id}.jpg"));
+        fs::write(&preview, "poster")?;
+        let remote = Remote {
+            id: "shared".into(), name: "cropped.mp4".into(), size: 5,
+            kind: "video/mp4".into(), raw: String::new(), url: "https://example.test/clip".into(),
+            pending: false, processing: false, video_receipt: None,
+        };
+        let scope = "https://example.test|owner".to_string();
+        {
+            let mut s = core.data.lock();
+            s.library[0].share = Some((scope.clone(), remote.clone()));
+            s.jobs.push(Job {
+                library_id: id.into(), stage: "Done".into(), remote: Some(remote),
+                scope: scope.clone(), shared: true, ..Default::default()
+            });
+        }
+        core.cloud.lock().insert("r-shared".into(), json!({"remoteId":"shared"}));
+        assert_eq!(core.handle("refreshLocal", json!(id))?, "present");
+        fs::remove_file(&path)?;
+        assert_eq!(core.handle("refreshLocal", json!(id))?, "removed");
+        assert!(!preview.exists());
+        assert!(core.remote("r-shared").is_ok());
+        assert_eq!(fs::read(&other)?, b"video");
+        let reloaded = app(d.path())?;
+        let s = reloaded.data.lock();
+        assert_eq!(s.library.len(), 1);
+        assert_eq!(s.library[0].file, other);
+        let job = s.jobs[0].view(&scope);
+        assert_eq!(job["localRemoved"], true);
+        assert_eq!(job["remote"]["id"], "shared");
+        assert_eq!(job["deleted"], false);
+        assert!(!s.hidden.contains_key(&path));
+        Ok(())
+    }
+
+    #[test]
+    fn external_delete_skips_unavailable_folders_and_active_jobs() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let dir = d.path().join("external");
+        let offline = d.path().join("offline");
+        fs::create_dir(&dir)?;
+        let path = dir.join("shot.png");
+        fs::write(&path, "image")?;
+        let id = core.ingest(vec![path.clone()], false, "")?[0]["id"].clone();
+        fs::rename(&dir, &offline)?;
+        assert_eq!(core.handle("refreshLocal", id.clone())?, "unavailable");
+        core.handle("refreshLocal", Value::Null)?;
+        assert_eq!(core.data.lock().library.len(), 1);
+        fs::rename(&offline, &dir)?;
+        assert_eq!(core.handle("refreshLocal", id.clone())?, "present");
+        core.data.lock().jobs.push(Job {
+            file: path.clone(), stage: "Uploading".into(), ..Default::default()
+        });
+        fs::remove_file(&path)?;
+        core.handle("refreshLocal", Value::Null)?;
+        assert_eq!(core.data.lock().library.len(), 1);
+        core.data.lock().jobs[0].stage = "Failed".into();
+        core.handle("refreshLocal", Value::Null)?;
+        assert!(core.data.lock().library.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn external_delete_in_watched_folder_reappears_when_restored() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let path = core.clips.join("replay.mp4");
+        fs::write(&path, "video")?;
+        let old = core.ingest(vec![path.clone()], false, "")?[0]["id"].clone();
+        core.scan()?;
+        fs::remove_file(&path)?;
+        core.scan()?;
+        assert!(core.data.lock().library.is_empty());
+        fs::write(&path, "restored")?;
+        core.scan()?;
+        assert!(core.data.lock().library.is_empty());
+        core.scan()?;
+        let s = core.data.lock();
+        assert_eq!(s.library.len(), 1);
+        assert_ne!(s.library[0].id, old);
+        assert_eq!(fs::read(&path)?, b"restored");
+        Ok(())
+    }
+
+    #[test]
+    fn external_delete_on_review_never_issues_a_delete_token() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let path = d.path().join("cropped.mp4");
+        fs::write(&path, "video")?;
+        let id = core.ingest(vec![path.clone()], false, "")?[0]["id"].clone();
+        fs::remove_file(&path)?;
+        let review = core.handle("prepareDelete", json!({"id":id,"video":true,"cloud":false}))?;
+        assert_eq!(review, json!({"missing": true}));
+        assert!(core.pending_delete.lock().is_none());
+        assert!(core.data.lock().library.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn external_delete_persists_a_batch_or_keeps_the_entire_index() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let core = app(d.path())?;
+        let files = ["image.png", "sound.wav", "video.mp4"].map(|name| d.path().join(name));
+        for path in &files {
+            fs::write(path, "media")?;
+        }
+        core.ingest(files.to_vec(), false, "")?;
+        fs::remove_file(&files[0])?;
+        fs::remove_file(&files[1])?;
+        // Simulate a failed write without relying on Unix permission bits.
+        let blocked = core.home.join("library.new");
+        fs::create_dir(&blocked)?;
+        assert!(core.handle("refreshLocal", Value::Null).is_err());
+        assert_eq!(core.data.lock().library.len(), 3);
+        fs::remove_dir(blocked)?;
+        core.handle("refreshLocal", Value::Null)?;
+        let reloaded = app(d.path())?;
+        let data = reloaded.data.lock();
+        assert_eq!(data.library.len(), 1);
+        assert_eq!(data.library[0].file, files[2]);
         Ok(())
     }
 

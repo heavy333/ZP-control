@@ -98,6 +98,10 @@ fn check_identity(file: &std::path::Path, size: u64, mtime: u64, expected: Optio
 }
 
 impl SequenceJob {
+    pub(crate) fn uses_local(&self, id: &str) -> bool {
+        self.parts.iter().any(|part| !temporary(part) && part.id == id)
+    }
+
     pub(super) fn prepare(app: &Core, v: &Value) -> Result<Self> {
         let values = v.get("sequence").and_then(Value::as_array).context("Invalid sequence.")?;
         ensure!((1..=32).contains(&values.len()), "Invalid sequence part count.");

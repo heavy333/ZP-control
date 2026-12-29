@@ -1094,6 +1094,34 @@ async function start() {
   await page.keyboard.press("Escape");
   await $("#modal").waitFor({ state: "hidden" });
   await $('#page [data-act="layout"][data-id="grid"]').click();
+  // Explorer deletions must clear only the matching tile, even when the app
+  // stays focused and the user opens a stale video before the next refresh.
+  for (const action of ["focus", "open", "return", "delete"]) {
+    const pathOnDisk = path.join(run, "deleted-" + action + ".mkv");
+    fs.copyFileSync(input, pathOnDisk);
+    const [item] = await result("addFixture", [pathOnDisk]);
+    const tile = $('.card[data-file="' + item.id + '"]');
+    await tile.waitFor();
+    await page.waitForFunction(() => !checkingLocal);
+    if (action === "return") await nav("transfers");
+    fs.unlinkSync(pathOnDisk);
+    if (action === "focus") await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    if (action === "open") await tile.locator('[data-act="open"]').first().click();
+    if (action === "return") await nav("library");
+    if (action === "delete") {
+      await tile.locator('[data-act="more"]').click();
+      await button("remove", "#popup").click();
+    }
+    await page.waitForFunction(id => !S.library.some(f => f.id === id), item.id);
+    await tile.waitFor({ state: "detached" });
+    await $("#modal").waitFor({ state: "hidden" });
+    if (action === "delete") {
+      assert.deepEqual(deleteRequests.splice(0), [["prepareDelete", {id: item.id, cloud: false, video: true}]]);
+      assert.deepEqual(deletePlan, { missing: true }, "No delete token for a file already gone");
+    }
+    assert(!(await result("model")).library.some(f => f.id === item.id));
+    assert(await $('.card[data-file="' + posterId + '"]').isVisible());
+  }
   await nav("capture");
   await $("#autoReplayEnabled").waitFor({ state: "visible" });
   assert.equal(await $("#autoReplayEnabled").isChecked(), false, "Automatic replay is opt-in");
@@ -1186,11 +1214,12 @@ async function start() {
 
   await expandAdvanced("captureAdvanced", ["#cap_mbps", "#capEnc"]);
   const gameOnly = $("#cap_gameOnly");
-  assert(await gameOnly.isHidden(), "Manual controls start collapsed");
-  await $("#manualCapture > summary").click();
-  await gameOnly.waitFor({ state: "visible" });
+  assert(await gameOnly.isVisible(), "Recording controls are visible on entry");
+  assert.equal(await $("#source").inputValue(), "");
+  assert.match(await $("#replaySourceHint").innerText(), /active display/);
   assert(await gameOnly.isDisabled(), "Game audio requires a window");
   await $("#source").selectOption("hwnd:1");
+  assert.match(await $("#replaySourceHint").innerText(), /selected below/);
   assert.equal(await gameOnly.isEnabled(), true);
   await gameOnly.check();
   assert.equal(await gameOnly.isChecked(), true);
@@ -1204,7 +1233,9 @@ async function start() {
   await $("#autoReplayMode").selectOption("game");
   assert.match(await $("#autoPrivacy").innerText(), /only the game window/);
 
-  const audioSection = $('#page .toolsSection').filter({ hasText: "Audio devices" });
+  await $("#source").selectOption("");
+  assert.match(await $("#replaySourceHint").innerText(), /active display/);
+  const audioSection = $("#page .audioDevices");
   await audioSection.waitFor({ state: "visible" });
   assert.equal(await audioSection.count(), 1);
   const addAudioDevice = audioSection.locator("#addAudioDevice");
@@ -1272,6 +1303,29 @@ async function start() {
   await nav("capture");
   await devicesSettled();
   await waitForExtra(expectedExtraAudio);
+  assert(await $("#extraAudioWarning").isHidden(), "Valid additional devices need no error banner");
+  for (const [width, height] of [[1920, 1055], [1360, 850], [980, 645]]) {
+    await page.setViewportSize({ width, height });
+    const layout = await page.evaluate(() => {
+      const area = document.querySelector("#page");
+      area.scrollTop = 0;
+      const bottom = selector => document.querySelector(selector).getBoundingClientRect().bottom;
+      const actions = [bottom("#page [data-act=startReplay]"), bottom("[data-act=startRec]"), bottom("#source")];
+      area.scrollTop = area.scrollHeight;
+      const save = document.querySelector("#saveAutoReplay").getBoundingClientRect();
+      area.scrollTop = 0;
+      return {
+        fullWidth: area.scrollWidth <= area.clientWidth,
+        fullHeight: area.scrollHeight <= area.clientHeight,
+        ready: Math.max(...actions) <= innerHeight,
+        saveVisible: save.top >= 0 && save.bottom <= innerHeight,
+        readable: [...area.querySelectorAll(".extraAudioName")].every(el => el.clientWidth > 200),
+      };
+    });
+    assert(layout.fullWidth && layout.ready && layout.saveVisible && layout.readable, JSON.stringify(layout));
+    if (width >= 1360) assert(layout.fullHeight, "Standard Capture settings should fit at " + width);
+  }
+  await large();
   const restoredRows = $('#page #extraAudio .extraAudioRow');
   assert.deepEqual(await extraState(restoredRows), expectedExtraAudio);
 

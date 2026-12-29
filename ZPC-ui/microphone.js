@@ -147,13 +147,15 @@ window.ZipMic = (() => {
       updateMeter();
     }
 
-    on(volume, "input", () => {
+    function updateVolume() {
       const label = volume.value + "%";
       el("micVolumeValue").value = label;
       volume.setAttribute("aria-valuetext", label);
+      volume.style.setProperty("--gain", volume.value / volume.max * 100 + "%");
       if (playback) playback.gain.gain.value = scale();
       updateMeter();
-    });
+    }
+    on(volume, "input", updateVolume);
     on(el("micReset"), "click", () => {
       volume.value = "100";
       volume.dispatchEvent(new Event("input", { bubbles: true }));
@@ -165,7 +167,7 @@ window.ZipMic = (() => {
       if (document.hidden) discard();
     });
     panel = { root, controller, discard, level };
-    updateMeter();
+    updateVolume();
   }
 
   function dispose() {

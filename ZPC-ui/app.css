@@ -3092,41 +3092,24 @@ dialog.normal:has(.mediaView > :is(img, video)) .viewer-nav {
   box-shadow: none;
 }
 
-.toolsView .toolsSection,
-.toolsView .captureAction {
+.toolsView .toolsSection {
   min-width: 0;
   padding: 18px 20px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 7px;
 }
-.toolsView.captureView .toolsSection {
-  padding: 14px 16px;
-}
 .toolsView .toolsSectionHead {
   padding-bottom: 15px;
 }
-.toolsView.captureView .toolsSectionHead {
-  padding-bottom: 8px;
-}
-.toolsView.captureView .toolsSectionHead h2,
-.toolsView.captureView .actionHeading h3 {
-  color: var(--txt);
-  font-size: 15px;
-  line-height: 1.3;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-}
-.toolsView .toolsSectionHead h2,
-.toolsView .actionHeading h3 {
+.toolsView .toolsSectionHead h2 {
   color: var(--txt);
   font-size: 20px;
   line-height: 1.25;
   font-weight: 600;
   letter-spacing: -0.025em;
 }
-.toolsView .toolsSectionHead p,
-.toolsView .actionHeading p {
+.toolsView .toolsSectionHead p {
   max-width: 68ch;
   margin-top: 5px;
   color: var(--sub);
@@ -3136,61 +3119,6 @@ dialog.normal:has(.mediaView > :is(img, video)) .viewer-nav {
 .toolsView .toolsSectionHead + * {
   border-top: 1px solid var(--line);
   padding-top: 16px;
-}
-.toolsView.captureView .toolsSectionHead + * {
-  padding-top: 8px;
-}
-.toolsView .studioGrid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr);
-  gap: 16px;
-  align-items: start;
-}
-.toolsView .studioPrimary,
-.toolsView .studioActions,
-.toolsView .studioSecondary {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-width: 0;
-}
-.toolsView .studioPrimary {
-  padding: 14px 16px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 7px;
-}
-.toolsView .studioPrimary .toolsSection {
-  padding: 0;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
-}
-.toolsView .studioPrimary .toolsSection + .toolsSection {
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-}
-.toolsView .studioActions {
-  gap: 10px;
-  padding: 14px 16px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 7px;
-}
-.toolsView .studioActions .captureAction {
-  gap: 8px;
-  padding: 0 0 10px;
-  background: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-}
-.toolsView .studioActions .captureAction + .captureAction {
-  padding-top: 2px;
-}
-.toolsView .studioActions .notice {
-  padding-top: 0;
-  border-top: 0;
 }
 /* Native disclosure markers convey the open state without animation. */
 details.advanced {
@@ -3221,158 +3149,18 @@ details.advanced > summary + div {
 details.advanced .field select {
   width: 100%;
 }
-.toolsView .studioSecondary {
-  grid-column: 1 / -1;
-}
-.toolsView .autoReplay {
-  gap: 10px;
-}
-.toolsView .autoReplay > .fields {
-  align-items: start;
-  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
-}
-.toolsView .autoReplay .captureToggles {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
-  gap: 6px 18px;
-  margin-top: 0;
-}
-.toolsView .autoReplay .captureToggles .choice {
-  padding: 4px 0;
-  border-bottom: 0;
-}
-.toolsView .autoReplay > .fields > .stack {
-  min-width: 0;
-}
-.toolsView .autoReplay .row.wrap > small {
-  flex: 1 1 260px;
-}
-.toolsView .autoReplay .row.wrap {
-  gap: 8px;
-}
-.toolsView .autoReplay .row.wrap button {
-  max-width: 100%;
-  white-space: normal;
-}
-#autoGames {
-  min-width: 0;
-  max-height: min(24vh, 184px);
-  overflow: auto;
-  padding: 4px;
-  gap: 4px;
-}
-#autoGames:empty {
-  display: none;
-}
-#autoGames .row > .truncate {
-  flex: 1;
-}
-#autoGames .row > button {
-  flex: none;
-}
-.toolsView .studioSecondary .toolsSection {
-  padding: 12px 16px;
-}
-.toolsView .studioSecondary .toolsSectionHead {
-  padding-bottom: 8px;
-}
-.toolsView .studioSecondary .toolsSectionHead + * {
-  padding-top: 8px;
-}
-.toolsView .sourceField {
-  gap: 8px;
-}
-.toolsView .sourceField select {
-  flex: 1;
-  width: 100%;
-}
-.toolsView .captureToggles,
 .toolsView .profileBody {
   display: flex;
   flex-direction: column;
   gap: 0;
   margin-top: 16px;
 }
-.toolsView.captureView .captureToggles,
-.toolsView.captureView .profileBody {
-  margin-top: 8px;
-}
-.toolsView .captureToggles .choice,
 .toolsView .profileBody .choice {
   padding: 12px 0;
   border-bottom: 1px solid var(--line);
 }
-.toolsView.captureView .captureToggles .choice,
-.toolsView.captureView .profileBody .choice {
-  padding: 6px 0;
-}
-.toolsView .captureToggles .choice:last-child,
 .toolsView .profileBody > .choice {
   border-bottom: 0;
-}
-.toolsView .captureAction {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.toolsView.captureView .captureAction {
-  gap: 8px;
-}
-.toolsView .actionControl {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px;
-  padding-top: 15px;
-  border-top: 1px solid var(--line);
-}
-.toolsView.captureView .actionControl {
-  flex-wrap: nowrap;
-  gap: 8px;
-  padding-top: 8px;
-}
-.toolsView.captureView .actionControl > .spacer {
-  flex: 1 1 auto;
-}
-.toolsView.captureView .actionHotkey {
-  flex: 0 1 110px;
-}
-.toolsView.captureView .actionHeading p {
-  margin-top: 3px;
-}
-.toolsView .actionControl > .spacer {
-  flex: 1 1 160px;
-}
-.toolsView .actionControl .fill {
-  width: 100%;
-}
-.toolsView .actionHotkey {
-  display: flex;
-  flex: 0 1 auto;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  max-width: 100%;
-}
-.toolsView .actionHotkey small {
-  font-size: 11px;
-}
-.toolsView .actionHotkey kbd {
-  max-width: 150px;
-}
-.toolsView #captureBudget {
-  margin-top: -7px;
-  font-variant-numeric: tabular-nums;
-}
-.toolsView .captureQuality,
-#captureAdvanced > .fields {
-  gap: 10px 12px;
-}
-#captureAdvanced {
-  margin-top: 12px;
-}
-#captureAdvanced > .fields {
-  padding-inline: 0;
 }
 .toolsView .profileFields {
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -3398,14 +3186,228 @@ details.advanced .field select {
   justify-content: flex-end;
   padding-top: 0;
 }
-.toolsView.captureView input[type="radio"] {
-  min-height: 0;
+/* Capture keeps both start actions above the settings they share. */
+#page:has(> .captureSetup) {
+  padding-block: 0 18px;
+  scroll-padding-top: 78px;
 }
-.toolsView.captureView:not(:has(.captureLive)) .studioSecondary .toolsSectionHead {
-  padding-bottom: 6px;
+.captureSetup {
+  container: studio / inline-size;
+  margin-inline: auto;
+  --studio-gap: clamp(12px, 1.5vh, 18px);
+  --studio-pad: clamp(14px, 1.9vh, 22px);
 }
-.toolsView.captureView:not(:has(.captureLive)) .studioSecondary .toolsSectionHead + * {
-  padding-top: 6px;
+.captureSetup .pageTop {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  margin-bottom: 0;
+  padding-block: var(--studio-pad) var(--studio-gap);
+  background: var(--bg);
+}
+.captureSetup .pageTop .spacer {
+  display: block;
+}
+.captureSetup .pageTop > button {
+  margin-left: 0;
+}
+.captureSetup .studioGrid,
+.captureSetup .captureCommands {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--studio-gap);
+}
+.captureSetup .studioGrid {
+  margin-top: var(--studio-gap);
+  align-items: start;
+}
+.captureSetup .studioColumn,
+.captureSetup .toolsSection,
+.captureSetup .captureAction {
+  display: grid;
+  align-content: start;
+  gap: var(--studio-gap);
+}
+.captureSetup .toolsSection,
+.captureSetup .captureAction {
+  padding: var(--studio-pad);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.captureSetup h2,
+.captureSetup h3 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  color: var(--txt);
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+}
+.captureSetup h2 svg {
+  color: var(--light);
+  flex-shrink: 0;
+}
+.captureSetup h3 {
+  font-size: 13px;
+  letter-spacing: inherit;
+}
+.captureSetup .captureAction {
+  grid-template-rows: auto 1fr auto;
+  gap: 8px;
+}
+.captureSetup .captureAction h2 {
+  font-size: 17px;
+}
+.captureSetup .captureAction button {
+  min-width: 144px;
+}
+.captureSetup .captureAction p {
+  margin: 0;
+  max-width: 70ch;
+}
+.captureSetup .captureKeys,
+.captureSetup .captureKeys span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+.captureSetup .captureKeys span {
+  gap: 6px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.captureSetup .captureKeys kbd {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.captureSetup .captureQuality {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr 1fr;
+  gap: 12px;
+}
+.captureSetup #captureAdvanced > summary {
+  padding: 10px 0 0;
+}
+.captureSetup #captureAdvanced > summary:hover,
+.captureSetup #captureAdvanced[open] > summary {
+  color: var(--txt);
+  background: transparent;
+}
+.captureSetup #captureAdvanced .fields {
+  padding-inline: 0;
+}
+.captureSetup .sourceGroup,
+.captureSetup .autoTarget {
+  display: grid;
+  gap: 7px;
+}
+.captureSetup .sourceGroup > label {
+  font-size: 12px;
+  font-weight: 530;
+  color: var(--sub);
+}
+.captureSetup .sourceField {
+  gap: 8px;
+}
+.captureSetup .sourceField select {
+  flex: 1;
+  width: 100%;
+  min-height: 38px;
+  text-overflow: ellipsis;
+}
+.captureSetup .sourceField .icon {
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--line2);
+}
+.captureSetup .captureToggles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+.captureSetup .choice {
+  gap: 9px;
+}
+.captureSetup .choice small,
+.captureSetup .help {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.captureSetup .gameChoices {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.captureSetup .gameChoices p {
+  margin: 3px 0 0;
+}
+.captureSetup .gameChoices button {
+  flex-shrink: 0;
+}
+#autoGames {
+  margin-top: 8px;
+  max-height: min(24vh, 184px);
+  overflow: auto;
+  gap: 4px;
+}
+#autoGames:empty, #deviceStatus:empty {
+  display: none;
+}
+.captureSetup .audioDevices > .row {
+  margin-block: -5px;
+}
+.captureSetup [data-act="refreshDevices"] {
+  margin-right: -6px;
+}
+.captureSetup .notice {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+@media (max-height: 900px) {
+  .captureSetup {
+    --studio-pad: 14px;
+    --studio-gap: 12px;
+  }
+  .captureSetup .captureAction {
+    gap: 5px;
+  }
+  .captureSetup .field, .captureSetup .sourceGroup, .captureSetup .autoTarget {
+    gap: 5px;
+  }
+  .captureSetup .captureDevices, .captureSetup .audioDeviceGroup {
+    gap: 10px;
+  }
+  .captureSetup .gameChoices {
+    padding-top: 10px;
+  }
+}
+@container studio (max-width: 830px) {
+  .captureSetup .studioGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .captureSetup .captureAction .row {
+    flex-wrap: wrap;
+  }
+}
+@container studio (max-width: 660px) {
+  .captureSetup .captureCommands {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container studio (max-width: 424px) {
+  .captureSetup .captureQuality,
+  .captureSetup .captureToggles {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .captureSetup .row.between {
+    flex-wrap: wrap;
+  }
 }
 
 .toolsView .captureLive {
@@ -3984,13 +3986,6 @@ details.advanced .field select {
   .toolsView .settingsRows.shortcutRows > .field {
     grid-template-columns: minmax(0, 1fr);
   }
-  .toolsView .studioGrid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .toolsView .studioSecondary {
-    grid-column: auto;
-  }
-  .toolsView .autoReplay > .fields,
   .toolsView .profileFields,
   .toolsView .profileOptions {
     grid-template-columns: minmax(0, 1fr);
@@ -4002,34 +3997,9 @@ details.advanced .field select {
   .toolsView .captureLive {
     padding: 16px;
   }
-  .toolsView.captureView .studioPrimary,
-  .toolsView.captureView .studioActions,
-  .toolsView.captureView .studioSecondary .toolsSection {
-    padding: 12px;
-  }
-  .toolsView.captureView .studioPrimary .toolsSection,
-  .toolsView.captureView .studioActions .captureAction {
-    padding: 0;
-  }
-  .toolsView.captureView .studioPrimary .toolsSection + .toolsSection {
-    padding-top: 10px;
-  }
-  .toolsView.captureView .studioActions .captureAction {
-    padding-bottom: 10px;
-  }
-  .toolsView.captureView .studioActions .captureAction + .captureAction {
-    padding-top: 2px;
-  }
-  .toolsView .actionControl,
   .toolsView .liveActions {
     align-items: stretch;
     flex-direction: column;
-  }
-  .toolsView .actionHotkey {
-    align-items: flex-start;
-  }
-  .toolsView .actionHotkey kbd {
-    max-width: 100%;
   }
   .toolsView .settingsRows > .field {
     grid-template-columns: minmax(0, 1fr);
@@ -4061,8 +4031,6 @@ details.advanced .field select {
 }
 @media (max-width: 520px) {
   #captureAdvanced > .fields,
-  .toolsView .autoReplay > .fields,
-  .toolsView .captureQuality,
   .toolsView .profileFields,
   .toolsView .profileOptions {
     grid-template-columns: minmax(0, 1fr);
@@ -4134,75 +4102,10 @@ details.advanced .field select {
   .toolsView .liveHotkeys > span {
     flex-basis: 160px;
   }
-  .toolsView.captureView:not(:has(.captureLive)) .pageTop {
-    margin-bottom: 10px;
-  }
-  .toolsView.captureView .studioGrid,
-  .toolsView.captureView .studioPrimary,
-  .toolsView.captureView .studioActions,
-  .toolsView.captureView .studioSecondary {
-    gap: 8px;
-  }
-  .toolsView.captureView .studioPrimary,
-  .toolsView.captureView .studioSecondary .toolsSection {
-    padding: 10px 12px;
-  }
-  .toolsView.captureView .toolsSectionHead {
-    padding-bottom: 6px;
-  }
-  .toolsView.captureView .toolsSectionHead + * {
-    padding-top: 6px;
-  }
-  .toolsView.captureView .toolsSectionHead p,
-  .toolsView.captureView .actionHeading p {
-    margin-top: 2px;
-    font-size: 12px;
-    line-height: 1.35;
-  }
-  .toolsView.captureView .captureToggles,
-  .toolsView.captureView .profileBody {
-    margin-top: 6px;
-  }
-  .toolsView.captureView .captureToggles .choice {
-    padding: 4px 0;
-  }
-  .toolsView.captureView .studioActions {
-    padding: 10px 12px;
-  }
-  .toolsView.captureView .captureAction {
-    gap: 6px;
-    padding-bottom: 8px;
-  }
-  .toolsView.captureView .actionControl {
-    gap: 6px;
-    padding-top: 6px;
-  }
-  .toolsView.captureView .actionHotkey {
-    flex-basis: 96px;
-  }
-  .toolsView.captureView .actionHotkey small {
-    font-size: 10px;
-  }
-  .toolsView.captureView .profileOptions {
-    padding-top: 6px;
-  }
-  .toolsView.captureView .profileOptions .choice {
-    padding: 0;
-  }
-  .toolsView.captureView .notice {
-    padding-top: 6px;
-  }
   .toolsView .pageTop {
     margin-bottom: 14px;
   }
-  .toolsView .studioGrid,
-  .toolsView .studioPrimary,
-  .toolsView .studioActions,
-  .toolsView .studioSecondary {
-    gap: 12px;
-  }
-  .toolsView .toolsSection,
-  .toolsView .captureAction {
+  .toolsView .toolsSection {
     padding: 14px 16px;
   }
   .toolsView .toolsSectionHead {
@@ -4211,19 +4114,8 @@ details.advanced .field select {
   .toolsView .toolsSectionHead + * {
     padding-top: 10px;
   }
-  .toolsView .captureAction {
-    gap: 10px;
-  }
-  .toolsView .captureToggles .choice,
   .toolsView .profileBody .choice {
     padding: 8px 0;
-  }
-  .toolsView.captureView .captureToggles .choice small {
-    font-size: 11px;
-    line-height: 1.35;
-  }
-  .toolsView .actionControl {
-    padding-top: 10px;
   }
 }
 /* Keep editor actions visible while the clip and settings scroll together. */
@@ -5203,26 +5095,30 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
 }
 
 /* Audio device selection */
-.captureDevices {
-  min-width: 0;
-  gap: 10px;
-}
+.captureDevices,
 .audioDeviceGroup {
+  display: grid;
   min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--bg) 45%, var(--panel));
+  gap: 14px;
+}
+.audioDeviceGroup + .audioDeviceGroup {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  gap: 9px;
 }
 #micPanel {
   display: grid;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 14px;
   min-width: 0;
-  margin: 8px 0 10px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--line);
+  margin-top: -3px;
   font-size: 12px;
   color: var(--sub);
+}
+#micPanel > :first-child, #micMeter, #micStatus,
+#micPanel:has(#micMeter:not([hidden])) > * {
+  grid-column: 1 / -1;
 }
 .micRow {
   display: flex;
@@ -5242,10 +5138,29 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
   font-weight: 600;
 }
 #micVolume {
-  height: 16px;
+  width: 100%;
+  height: 18px;
   margin: 0;
+  padding: 0;
   border: none;
   background: transparent;
+}
+@media (forced-colors: none) {
+  #micVolume, #micVolume::-webkit-slider-thumb {
+    appearance: none;
+  }
+  #micVolume::-webkit-slider-runnable-track {
+    height: 5px;
+    background: linear-gradient(to right, var(--light) var(--gain), var(--line2) var(--gain));
+    border-radius: 4px;
+  }
+  #micVolume::-webkit-slider-thumb {
+    width: 14px;
+    height: 14px;
+    margin-top: -4.5px;
+    border-radius: 50%;
+    background: var(--light);
+  }
 }
 .micRow button {
   min-height: 28px;
@@ -5304,10 +5219,6 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
 #extraAudio:empty {
   display: none;
 }
-#extraAudio:not(:empty) {
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
-}
 .extraAudioRow {
   display: grid;
   grid-template-columns: 92px minmax(0, 1fr) auto;
@@ -5332,25 +5243,14 @@ dialog.recordingConfirm .modalFoot button:focus-visible {
 .extraAudioRow > * {
   min-width: 0;
 }
-#addAudioDevice,
 button.removeAudioDevice {
+  width: 32px;
   min-height: 32px;
-  padding: 5px 10px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: var(--panel);
-  color: var(--sub);
-  font-size: 12px;
-  white-space: nowrap;
+  height: 32px;
 }
-#addAudioDevice:enabled:hover,
-button.removeAudioDevice:enabled:hover {
-  border-color: var(--line2);
-  background: var(--raise);
-  color: var(--txt);
-}
-button.removeAudioDevice {
-  width: auto;
+.captureSetup button.removeAudioDevice:enabled:hover {
+  background: color-mix(in srgb, var(--red) 10%, var(--panel));
+  color: var(--red);
 }
 #extraAudioWarning,
 .audioWarning {
@@ -5367,13 +5267,10 @@ button.removeAudioDevice {
 .audioWarning:empty {
   display: none;
 }
-#extraAudioDisclosure {
-  color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
+#extraAudio:empty ~ #extraAudioDisclosure {
+  display: none;
 }
-@container (max-width: 359px) {
+@container (max-width: 405px) {
   .extraAudioRow {
     grid-template-columns: minmax(0, 1fr) auto;
   }

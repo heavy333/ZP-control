@@ -962,12 +962,22 @@ function resumeView() {
   pendingUpload = false;
   if (files) receive("library", files);
   if (jobs) receive("jobs", jobs);
+  refreshLocal();
   if (uploaded) {
     go(refreshStats);
     refreshCloudAfterUpload();
   }
 }
 document.addEventListener("visibilitychange", resumeView);
+// Explorer can remove imports from any folder. Recheck on return without
+// polling every file or refreshing the grid when nothing has changed.
+let checkingLocal = false;
+function refreshLocal() {
+  if (!S?.library.length || checkingLocal || inTray || document.hidden) return;
+  checkingLocal = true;
+  go(() => call("refreshLocal").finally(() => { checkingLocal = false; }));
+}
+window.addEventListener("focus", refreshLocal);
 function empty(ic, title, text, cta = "") {
   return `<div class="empty">${bubble(ic)}<h2>${esc(title)}</h2><p>${esc(text)}</p>${cta}</div>`;
 }
@@ -1712,6 +1722,7 @@ function navigate(id, preserveCaptureDraft = true) {
   cloudPage = 1;
   cloudFav = remoteFav;
   tab = remoteFav ? "cloud" : id;
+  if (["library", "favorites", "compress"].includes(tab)) refreshLocal();
   renderShell();
   $("#page").scrollTop = 0;
   if (tab === "capture" && !preserveCaptureDraft) return go(() => capturePage(false));
@@ -2185,6 +2196,21 @@ async function openCloudEdit(f) {
     );
   }
 }
+function dismissMissingFile() {
+  closeModal();
+  toast("The file was moved or deleted.", "", "Removed from On this PC");
+}
+async function unavailableLocalFile(f, current) {
+  const status = await call("refreshLocal", f.id);
+  if (!current()) return true;
+  if (status === "present") return false;
+  if (status === "removed") dismissMissingFile();
+  else {
+    closeModal();
+    toast("Check the drive or folder and try again.", "bad", "File unavailable");
+  }
+  return true;
+}
 async function openFile(f, compress = false) {
   if (!f.cloud && processingJob(f.id)) {
     toast("You can follow the upload in Transfers.", "", kind(f) === "video"
@@ -2205,6 +2231,12 @@ async function openFile(f, compress = false) {
       `<div class="mediaView viewer-surface">${mediaMarkup(f)}${viewerArrows()}</div><div class="modalFoot">${f.cloud ? btn("download", "Download", "download", "ghost", f.id) : tiny("reveal", "folder-open", "Show in Explorer", f.id)}<div class="spacer"></div>${cloudVideo ? btn("edit", "Edit clip", "scissors", "secondary", f.id) : ""}${links(f)}${f.cloud ? "" : S.user ? btn("upload", "Upload & share", "cloud-upload", "primary", f.id) : btn("account", "Connect to upload", "cloud", "primary")}</div>`,
     "normal",
   );
+  if (!f.cloud) {
+    const media = $("#modal .mediaView img, #modal .mediaView audio");
+    const check = () => go(() => unavailableLocalFile(f, () => media.isConnected));
+    if (media?.error || (media?.complete && !media.naturalWidth)) check();
+    else media?.addEventListener("error", check, { once: true });
+  }
   const video = $("#viewer");
   if (video)
     video.addEventListener("error", () => {
@@ -2415,6 +2447,7 @@ async function editor(f, compress, cloudKey = "", session = null) {
       if (!info?.duration) throw Error("Duration unavailable.");
     } catch (e) {
       if (edit !== context) return;
+      if (!f.temporary && await unavailableLocalFile(f, () => edit === context)) return;
       const cta = f.temporary
         ? btn("close", "Close", "", "secondary")
         : S.user
@@ -3799,7 +3832,7 @@ function transfers() {
       link = !j.deleted && j.remote,
       waiting = ["Waiting for account", "Waiting for connection"].includes(j.stage),
       temporaryEdit = String(j.libraryId || "").startsWith("edit-") && !j.accepted,
-      deadRetry = temporaryEdit && ["Failed", "Interrupted", "Canceled"].includes(j.stage),
+      deadRetry = (temporaryEdit || (j.localRemoved && !j.accepted)) && ["Failed", "Interrupted", "Canceled"].includes(j.stage),
       retry = !j.automatic && !deadRetry && !busy && !j.deleted && (j.stage !== "Done" ||
         (link && ["unconfirmed", "processing", "failed", "unavailable"].includes(j.preview))),
       storage = j.localRemoved ? " · Local copy removed" : "";
@@ -4319,8 +4352,7 @@ let captureAudioDevices = { inputs: [], outputs: [] },
   captureAudioDevicesReady = false;
 let gameOnlyRequested,
   gameOnlyDisplayOptIn = false;
-const gameOnlyHelp =
-  "Choose a game window to capture its sound, including any in-game chat.";
+const gameOnlyHelp = "Includes in-game chat.";
 function syncGameOnly() {
   const gameOnly = $("#cap_gameOnly"),
     system = $("#cap_system"),
@@ -4338,9 +4370,9 @@ function syncGameOnly() {
   if (note)
     note.textContent =
       display && gameOnlyRequested === true && !gameOnlyDisplayOptIn
-        ? "Game-only audio is off for displays. Turn on System audio explicitly to record all apps."
-        : !game && source
-          ? "Game audio requires a selected game window."
+        ? "Turn on System audio to record other apps."
+        : !game
+          ? "Select a game window to use this."
           : gameOnlyHelp;
 }
 const captureKeys = [
@@ -4419,7 +4451,7 @@ function extraAudioRow(device = { kind: "input", name: "" }) {
   row.className = "extraAudioRow";
   row.innerHTML = `<select class="extraAudioKind" aria-label="Additional audio device type">${options([["input", "Input"], ["output", "Output"]], kind)}</select>
     <select class="extraAudioName" aria-label="Additional audio device name">${options(deviceChoices(captureAudioDevices[kind === "input" ? "inputs" : "outputs"], name, "Choose device"), name)}</select>
-    <button type="button" class="removeAudioDevice" aria-label="Remove additional audio device">Remove</button>`;
+    <button type="button" class="removeAudioDevice ghost icon" aria-label="Remove additional audio device" title="Remove device">${icon("x", 16)}</button>`;
   return row;
 }
 function syncExtraAudioWarning() {
@@ -4444,8 +4476,6 @@ function syncExtraAudioWarning() {
     if (captureAudioDevicesReady && !available.includes(device.name))
       messages.push(device.name + " is disconnected. Refresh devices and choose it again.");
   }
-  if (!messages.length && devices.some((device) => device.name))
-    messages.push("Additional devices may include other apps. Avoid recording the same sound twice if they share a mix with a primary device.");
   warning.textContent = [...new Set(messages)].join(" ");
 }
 function rememberExtraAudio() {
@@ -4506,13 +4536,12 @@ function captureDeviceFields() {
     ${field("Microphone input", select("micDevice", deviceChoices([], c.micDevice || ""), c.micDevice || ""))}
     ${window.ZipMic.markup(c.micVolume)}
     ${field("System audio output", select("outputDevice", deviceChoices([], c.outputDevice || ""), c.outputDevice || ""))}
-    </div><div class="audioDeviceGroup"><div class="audioGroupHead"><label>Additional audio devices</label>
-    <button type="button" id="addAudioDevice"${extraAudioDraft().length >= 6 ? " disabled" : ""}>Add device</button></div>
+    </div><div class="audioDeviceGroup"><div class="audioGroupHead"><h3>Additional audio devices</h3>
+    <button type="button" class="secondary small" id="addAudioDevice"${extraAudioDraft().length >= 6 ? " disabled" : ""}>${icon("plus", 15)}Add device</button></div>
     <div id="extraAudio"></div><div id="extraAudioWarning" class="help audioWarning" role="status" aria-live="polite"></div>
-    <div id="extraAudioDisclosure" class="help">Extra devices are shared across manual recording, automatic replay, and replay. They record even when primary system audio and microphone are off, and may record other apps.</div>
+    <div id="extraAudioDisclosure" class="help">Each device records a separate track in all modes, even with system audio and microphone off. Avoid adding the same mix twice.</div>
     </div></div>
-    <div class="row wrap"><small class="spacer help" id="deviceStatus" role="status">Loading audio devices…</small>
-    ${btn("refreshDevices", "Refresh devices", "refresh-cw", "secondary small")}</div>`;
+    <small class="help" id="deviceStatus" role="status">Loading audio devices...</small>`;
 }
 function rememberCaptureForm() {
   const form = $("#source");
@@ -4524,7 +4553,7 @@ async function loadCaptureDevices() {
   window.ZipMic.discard();
   const request = ++devicesRequest;
   const status = $("#deviceStatus");
-  if (status) status.textContent = "Loading audio devices…";
+  if (status) status.textContent = "Loading audio devices...";
   try {
     const devices = await call("audioDevices");
     if (request !== devicesRequest || !$("#micDevice")?.isConnected) return;
@@ -4546,7 +4575,7 @@ async function loadCaptureDevices() {
       if (name.value !== selected) name.value = selected;
     }
     syncExtraAudioWarning();
-    if (status) status.textContent = "Select an input and output, then Save changes.";
+    if (status) status.textContent = "";
   } catch (error) {
     if (request === devicesRequest && status)
       status.textContent = "Couldn’t refresh devices. " + error.message;
@@ -4556,12 +4585,12 @@ function manualAudioNote() {
   const source = $("#source")?.value || "";
   if (source.startsWith("hmonitor:"))
     return gameOnlyRequested === true && !gameOnlyDisplayOptIn && !$("#cap_system")?.checked
-      ? "Game-only audio is off for this display. System audio is off; turn it on explicitly to record all apps."
-      : "Display capture includes other apps and notifications. System audio records the selected output.";
+      ? "This display includes other apps and notifications. System audio is off."
+      : "This display includes other apps and notifications.";
   if (source.startsWith("hwnd:") && $("#cap_gameOnly")?.checked)
-    return "Game-only audio follows the game. Microphone audio is separate.";
-  if (source) return "System audio records the selected output and may include other apps.";
-  return "Choose a window or display to override game detection for this session.";
+    return "Only this window and its game audio are captured. Other audio tracks stay separate.";
+  if (source) return "Captures only this window. System audio can include other apps.";
+  return "Choose a source to record. Until then, replay uses the sound settings under Automatic replay.";
 }
 function captureForm() {
   const form = $("#source");
@@ -4630,23 +4659,21 @@ function validateExtraAudio(cfg) {
   }
 }
 function automaticReplayPanel(auto) {
-  return toolsSection(
-    "Automatic replay",
-    `<div class="stack autoReplay">
-      ${check("autoReplayEnabled", auto.enabled, "Start replay when a game opens", "Replay stops when the game closes.")}
-      <div class="fields">
-        ${field("What to capture", select("autoReplayMode", [["game", "Game only"], ["desktop", "Entire desktop"]], auto.mode, 'aria-describedby="autoPrivacy"'))}
-        <div class="stack"><div class="row between"><h4>Extra games</h4>
-          <button type="button" class="secondary small" id="addAutoGame">Add game</button></div>
-          <div class="stack" id="autoGames"></div>
-        </div>
-      </div>
+  return `<section class="toolsSection autoReplay">
+    <h2>${icon("gamepad-2")}Automatic replay</h2>
+    ${check("autoReplayEnabled", auto.enabled, "Start replay when a game opens", "Replay stops when the game closes.")}
+    <div class="autoTarget">
+      ${field("What to capture", select("autoReplayMode", [["game", "Game only"], ["desktop", "Entire desktop"]], auto.mode, 'aria-describedby="autoPrivacy"'))}
       <p class="help" id="autoPrivacy" role="status"></p>
-      <div class="captureToggles">${check("autoReplaySound", auto.sound, "Include sound", "Desktop replay uses the selected system output.")}
-        ${check("autoReplayMic", auto.mic, "Microphone", "Save your microphone on a separate track.")}</div>
-    </div>`,
-    "Installed games are recognized automatically. Add a game only if it’s missed.",
-  );
+    </div>
+    <div class="captureToggles">${check("autoReplaySound", auto.sound, "Include sound")}
+      ${check("autoReplayMic", auto.mic, "Microphone")}</div>
+    <div class="gameChoices">
+      <div class="row between"><div><h3>Extra games</h3><p class="help">Add a game if detection misses it.</p></div>
+      <button type="button" class="secondary small" id="addAutoGame">${icon("plus", 15)}Add game</button></div>
+      <div class="stack" id="autoGames"></div>
+    </div>
+  </section>`;
 }
 
 function bindAutomaticReplay(auto) {
@@ -4665,18 +4692,18 @@ function bindAutomaticReplay(auto) {
     const note = $("#autoPrivacy");
     if (!note) return;
     const disclosure = extraAudioDraft().length
-      ? " Additional audio devices also record during automatic replay even if game/system audio or microphone is off, and may include other apps."
+      ? " Additional audio devices also record and may pick up other apps."
       : "";
     note.textContent = (mode.value === "desktop"
-      ? "Records the whole display, including other apps and notifications. System audio records the selected output."
-      : "Automatic replay records only the game window. Game audio may include in-game chat.") + disclosure;
+      ? "Records the whole display, including other apps and notifications."
+      : "Records only the game window. Game audio can include in-game chat.") + disclosure;
   }
   function showGames() {
     list.innerHTML = games.map((path, i) => {
       const name = esc(path.split(/[\\/]/).pop());
       return `<div class="row"><span class="spacer truncate" title="${esc(path)}">${name}</span>
         <button type="button" class="ghost small" data-remove="${i}" aria-label="Remove ${name}">Remove</button></div>`;
-    }).join("") || "<small>Optional · Choose a game’s .exe file</small>";
+    }).join("");
   }
   mode.addEventListener("change", privacy);
   $("#autoPrivacy")?.addEventListener("extraAudioChange", privacy);
@@ -4723,7 +4750,7 @@ function bindAutomaticReplay(auto) {
 
 function captureSourceOptions(sources) {
   return [
-    ["", "Game or active display"],
+    ["", "Automatic (replay only)"],
     ...sources.map((v) => [v.id, `${v.name} · ${v.width} × ${v.height}`]),
   ];
 }
@@ -4816,52 +4843,63 @@ async function capturePage(preserveDraft = true) {
     lastCapture = { ...lastCapture, source: "", sourceName: "", game: "" };
   const value = (key) => lastCapture?.[key] ?? c[key];
   const sourcePairs = captureSourceOptions(sources);
-  $("#page").innerHTML = `<div class="toolsView captureView">${pageTitle("Capture", btn("folder", "Recordings", "folder-open", "secondary", "record") + '<button type="button" class="primary" id="saveAutoReplay">Save changes</button>')}
+  const shortcut = (label, key) =>
+    `<span>${label} <kbd>${esc(key || "Off")}</kbd></span>`;
+  $("#page").innerHTML = `<div class="toolsView captureView captureSetup">${pageTitle("Capture", btn("folder", "Recordings", "folder-open", "secondary", "record") + '<button type="button" class="primary" id="saveAutoReplay">Save changes</button>')}
+    <div class="captureCommands">
+      <section class="captureAction">
+        <div class="row between"><h2>Instant replay</h2>
+          ${btn("startReplay", "Start replay", "history", "primary")}</div>
+        <p id="replaySourceHint">Uses your game or the active display, including other apps and notifications.</p>
+        <div class="captureKeys">${shortcut("Start / stop", st.startReplayKey || st.recordKey)}${shortcut("Save replay", st.replayKey)}</div>
+      </section>
+      <section class="captureAction">
+        <div class="row between"><h2>Full recording</h2>
+          ${btn("startRec", '<span class="recDot"></span>Start recording', "", "secondary")}</div>
+        <p>Records a window or display to an MP4 on this PC until you stop.</p>
+        <div class="captureKeys">${shortcut("Start / stop", st.recordKey)}</div>
+      </section>
+    </div>
     <div class="studioGrid">
-      <div class="studioActions stack">
-        <section class="captureAction"><div class="actionHeading"><h3>Instant replay</h3><p>Replay captures your game. If no game is detected, it records the active display, including other apps and notifications.</p></div>
-          <div class="actionControl"><div class="spacer">${btn("startReplay", "Start replay", "history", "primary fill")}</div><span class="actionHotkey"><small>Start / stop</small><kbd>${esc(st.startReplayKey || st.recordKey || "No shortcut")}</kbd></span><span class="actionHotkey"><small>Save replay</small><kbd>${esc(st.replayKey || "No shortcut")}</kbd></span></div>
+      <div class="studioColumn">
+        <section id="manualCapture" class="toolsSection">
+          <h2>${icon("monitor")}Manual capture</h2>
+          <div class="sourceGroup">
+            <label for="source">Window or display</label>
+            <div class="row sourceField">${select("source", sourcePairs, source, 'aria-describedby="manualAudioNote"')}${tiny("refreshSources", "refresh-cw", "Refresh windows")}</div>
+            <p class="help" id="manualAudioNote"></p>
+          </div>
+          <div class="captureToggles">
+            ${check("cap_system", value("system"), "System audio", "Includes other apps on this output.")}
+            ${check("cap_gameOnly", value("gameOnly"), "Game audio only", gameOnlyHelp)}
+            ${check("cap_mic", value("mic") !== false, "Microphone", "Recorded on a separate track.")}
+            ${check("cap_cursor", value("cursor"), "Include mouse cursor")}
+          </div>
         </section>
         ${automaticReplayPanel(auto)}
-        ${message(clipNotice("Saved replays"))}
+        ${message(clipNotice("Replays and recordings"))}
       </div>
-      <div class="studioPrimary stack">
-        ${toolsSection(
-          "Recording quality",
-          `<div class="stack">${field(
-            "Replay length",
-            select(
-              "cap_seconds",
-              [15, 30, 60, 90, 120, 180, 300].map((x) => [x, x + " seconds"]),
-              value("seconds"),
-            ),
-          )}
-          <div class="fields captureQuality">
+      <div class="studioColumn">
+        <section class="toolsSection qualityPanel">
+          <h2>${icon("sliders-horizontal")}Recording quality</h2>
+          <div class="captureQuality">
+            ${field("Replay length", select("cap_seconds", [15, 30, 60, 90, 120, 180, 300].map((x) => [x, x + " seconds"]), value("seconds")))}
             ${field("Resolution", select("cap_height", [480, 720, 1080, 1440, 2160].map((x) => [x, x + "p"]), value("height")))}
             ${field("Frame rate", select("cap_fps", [24, 30, 60, 90, 120].map((x) => [x, x + " fps"]), value("fps")))}
           </div>
           <details id="captureAdvanced" class="advanced"><summary>Advanced settings</summary><div class="fields">
             ${field("Video bitrate (Mb/s)", `<input type="number" min="1" max="100" step="1" id="cap_mbps" value="${esc(value("mbps"))}">`)}
             ${field("Encoder", select("capEnc", encoderChoices(value("encoder")), value("encoder")))}
-          </div></details></div>`,
-        )}
-        ${toolsSection("Audio devices", `<div class="stack">${captureDeviceFields()}</div>`,
-          "Choose what to record. Game audio follows the game.")}
-      </div>
-      <details id="manualCapture" class="advanced toolsSection" style="grid-column:1/-1" ${source ? "open" : ""}><summary>Choose a window or record manually</summary><div class="stack">
-        <div class="row sourceField">${select("source", sourcePairs, source, 'aria-label="Window or display"')}${tiny("refreshSources", "refresh-cw", "Refresh windows")}</div>
-        <p class="help" id="manualAudioNote">${esc(manualAudioNote())}</p>
-        <div class="captureToggles">
-          ${check("cap_system", value("system"), "System audio", "System audio records the selected output. Other apps may be included.")}
-          ${check("cap_gameOnly", value("gameOnly"), "Game audio only", gameOnlyHelp)}
-          ${check("cap_mic", value("mic") !== false, "Microphone", "Save the selected Microphone input as a separate track.")}
-          ${check("cap_cursor", value("cursor"), "Include mouse cursor")}
-        </div>
-        <section class="captureAction"><div class="actionHeading"><h3>Full recording</h3><p>Save a local MP4 from the selected source until you stop.</p></div>
-          <div class="actionControl"><div class="spacer">${btn("startRec", '<span class="recDot"></span>Start recording', "", "secondary fill")}</div><span class="actionHotkey"><small>Start / stop</small><kbd>${esc(st.recordKey || "Shortcut disabled")}</kbd></span></div>
+          </div></details>
         </section>
-      </div></details>
-    </div></div>`;
+        <section class="toolsSection audioDevices">
+          <div class="row between"><h2>${icon("audio-lines")}Audio devices</h2>
+            ${btn("refreshDevices", "Refresh devices", "refresh-cw", "ghost small")}</div>
+          ${captureDeviceFields()}
+        </section>
+      </div>
+    </div>
+  </div>`;
   bindAutomaticReplay(auto);
   bindExtraAudioDevices();
   go(getEncoders);
@@ -4870,6 +4908,11 @@ async function capturePage(preserveDraft = true) {
     syncGameOnly();
     const note = $("#manualAudioNote");
     if (note) note.textContent = manualAudioNote();
+    const source = $("#source");
+    source.title = source.selectedOptions[0]?.textContent || "";
+    $("#replaySourceHint").textContent = source.value
+      ? "Uses the window or display selected below instead of game detection."
+      : "Uses your game or the active display, including other apps and notifications.";
     rememberCaptureForm();
     syncExtraAudioWarning();
   };
@@ -4906,17 +4949,6 @@ async function capturePage(preserveDraft = true) {
     }
     updateManual();
   });
-  const manual = $("#manualCapture");
-  manual?.addEventListener("toggle", () => {
-    if (!manual.isConnected || tab !== "capture" || capture) return;
-    if (manual.open) return rememberCaptureForm();
-    if (sourceSelect) sourceSelect.value = "";
-    gameOnlyDisplayOptIn = false;
-    syncGameOnly();
-    lastCapture = { ...lastCapture, ...captureForm(), extraAudio: extraAudioDraft(), source: "", sourceName: "", game: "" };
-    const note = $("#manualAudioNote");
-    if (note) note.textContent = manualAudioNote();
-  });
 }
 async function startCapture(replay, shortcut = false) {
   if (capBusy) return;
@@ -4931,10 +4963,12 @@ async function startCapture(replay, shortcut = false) {
   validateExtraAudio({ ...draft, extraAudio });
   const cfg = captureConfig({ ...draft, extraAudio: extraAudio.filter((device) => device.name) }, replay);
   if (!cfg.source) {
-    const manual = $("#manualCapture");
-    if (manual) manual.open = true;
-    $("#source")?.focus();
-    throw Error("Select a game window or display first.");
+    const source = $("#source");
+    source?.focus();
+    if (source?.showPicker && navigator.userActivation?.isActive) {
+      try { source.showPicker(); return; } catch {}
+    }
+    throw Error("Select a window or display first.");
   }
   if (cfg.gameOnly && !cfg.system)
     throw Error("Turn on System audio to capture game sound.");
@@ -5313,6 +5347,7 @@ async function reviewDelete(f, selection) {
     const plan = await call("prepareDelete", request);
     if (deleteReview !== review || review.closed || generation !== review.generation)
       return cancelDelete(plan?.token, review, false);
+    if (!request.cloud && plan?.missing) return dismissMissingFile();
     review.token = plan?.token || null;
     checkDeleteSelection(review);
     const linked = !!(plan?.local && plan?.remote);
@@ -5868,12 +5903,17 @@ function receive(kind, v) {
     }
     case "library": {
       const current = new Set(v.map((f) => f.id));
-      for (const f of S.library)
-        if (!current.has(f.id)) forgetPoster("/media/thumb/" + encodeURIComponent(f.id));
+      const removed = S.library.filter((f) => !current.has(f.id));
+      for (const f of removed) forgetPoster("/media/thumb/" + encodeURIComponent(f.id));
+      if (removed.some((f) => $("#popup [data-id]")?.dataset.id === f.id)) popupHide();
       S.library = v;
       renderShell();
       const preserving = deletionScroll && deletionScroll.view === deletionView();
-      if (["library", "favorites", "compress"].includes(tab) && !preserving) library();
+      if (["library", "favorites", "compress"].includes(tab) && !preserving) {
+        const top = $("#page").scrollTop;
+        library();
+        if (removed.length) $("#page").scrollTop = top;
+      }
       break;
     }
     case "jobs": {
@@ -6223,6 +6263,7 @@ async function boot() {
     $("#startupUpdate")?.remove();
     capture = S.capture;
     tab = homeTab();
+    refreshLocal();
     renderShell();
     render();
     go(refreshStats);

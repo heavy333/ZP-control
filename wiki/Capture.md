@@ -10,7 +10,9 @@ Click **Start replay** or press **Ctrl+Shift+F8**. Press the same shortcut again
 
 **With no game detected, replay captures the entire active display**, including other apps and notifications. If there is no active window, ZP control uses your primary display. **Include sound** records the selected system output on desktop. Check **Microphone** and any additional devices before starting. The banner shows the display number.
 
-To choose a different source, expand **Choose a window or record manually** and pick a window or display. That choice takes priority until you close the section. A manual replay stays on its original source until you stop it. Opening a game later does not switch the source.
+To override game detection, pick a **Window or display** under **Manual capture**. Check the sound and microphone options in that section, then click **Start replay**. The replay stays on that source until you stop it.
+
+Select **Automatic (replay only)** to use game detection again. With this option, **Start replay** uses the sound and microphone settings under **Automatic replay**, even if you start it with a shortcut.
 
 | Default shortcut | Action |
 | --- | --- |
@@ -65,6 +67,6 @@ Manual capture and automatic replay share the same extra-device selection. Extra
 
 ## Full recordings
 
-Select a source in the manual section and choose **Start recording**. Use **Add bookmark** during the session, then **Stop & save**. Open the file marked **RECORDING** under **On this PC** to [edit highlights](Editing.md).
+Pick a window or display under **Manual capture** and choose **Start recording** at the top of Capture. Use **Add bookmark** during the session, then **Stop & save**. Open the file marked **RECORDING** under **On this PC** to [edit highlights](Editing.md).
 
 [Wiki](Home.md)
