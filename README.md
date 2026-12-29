@@ -16,6 +16,8 @@
 </div>
 
 ---
+# PLEASE READ!
+This project is developed with the help of AI and contains AI-generated code. If you are not comfortable running software containing AI generated code, please skip this project or review the source before using it.
 
 ## Donate
 
