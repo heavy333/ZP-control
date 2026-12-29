@@ -47,6 +47,4 @@ Tag the tested commit as `v<version>`. Prepare a draft GitHub release with the i
 
 Check the two download links in the README and the public [update manifest](https://github.com/heavy333/ZP-control/releases/latest/download/update.json). Verify a fresh download and test an upgrade from the previous installed version when one is available.
 
-After checking the public downloads, run `node tools/downloads.mjs` from the repository root with Node.js 22.13 or newer. Review and commit `resources/Downloads.svg` to update the [downloads chart](../README.md#downloads). It shows up to ten recent stable releases. The badges count each Windows package across all releases and refresh separately.
-
 [Build instructions](Building.md) · [Wiki](Home.md)

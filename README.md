@@ -57,12 +57,6 @@ Replays, recordings and exported highlights stay in **On this PC**. Open a clip 
 
 Windows 10 or 11 on x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Capturing game audio separately requires Windows build 20348 or later. Both downloads include FFmpeg and FFprobe. Windows may show an unknown publisher warning. The installed app verifies updates with the project’s signing key. [How updates work](wiki/Getting-started.md#updates).
 
-### Downloads
-
-[![Setup and portable ZIP downloads by release](resources/Downloads.svg)](https://github.com/heavy333/ZP-control/releases)
-
-Each point counts Setup and portable ZIP downloads for that version, including updates and repeat downloads.
-
 ### Help and development
 
 [Capture and shortcuts](wiki/Capture.md) · [Editing](wiki/Editing.md) · [Sharing and storage](wiki/Sharing.md) · [Troubleshooting](wiki/Troubleshooting.md) · [Build from source](wiki/Building.md)
