@@ -430,7 +430,7 @@ async function start() {
   };
   const small = async () => page.setViewportSize({ width: 980, height: 645 });
   const large = async () => page.setViewportSize({ width: 1360, height: 850 });
-  const nav = async (k) => await $('#nav [data-act="nav"][data-id="' + k + '"]').click();
+  const nav = async (k) => await $('aside [data-act="nav"][data-id="' + k + '"]').click();
   const gameOption = (name) => $('#gameMenu [data-act="gameFilter"][data-id="' + name + '"]');
   const cardIds = () => $(".mediaGrid .card").evaluateAll((cards) => cards.map((c) => c.dataset.file));
   const clearGame = async () => {
