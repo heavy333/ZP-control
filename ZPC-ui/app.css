@@ -897,10 +897,11 @@ header > button,
   outline-offset: 2px;
 }
 #page {
+  --page-top: 24px;
   flex: 1;
   min-width: 0;
   overflow: auto;
-  padding: 24px var(--pad) 36px;
+  padding: var(--page-top) var(--pad) 36px;
   outline: 0;
 }
 #page:has(.libraryStart) {
@@ -1164,7 +1165,7 @@ option {
     --pad: 32px;
   }
   #page {
-    padding-top: 30px;
+    --page-top: 30px;
   }
 }
 @media (max-width: 1120px) {
@@ -1396,7 +1397,7 @@ body.railSmall #foot .profile {
     min-height: 32px;
   }
   #page {
-    padding-top: 18px;
+    --page-top: 18px;
     padding-bottom: 26px;
   }
   .pageTop {
@@ -1427,6 +1428,114 @@ body.railSmall #foot .profile {
   }
   .blockTitle {
     margin-top: 18px;
+  }
+}
+.selectionBar,
+.toolbar.selecting > :not(.selectionBar) {
+  display: none;
+}
+.toolbar.selecting {
+  position: sticky;
+  top: calc(-1 * var(--page-top));
+  z-index: 6;
+  background: var(--bg);
+  border-color: var(--line2);
+}
+.toolbar.selecting .selectionBar {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.selectionBar strong {
+  color: var(--txt);
+  font-size: 13px;
+  font-weight: 600;
+}
+.selectionBar .danger:enabled:hover {
+  border-color: var(--red);
+}
+.mediaGrid .card {
+  position: relative;
+}
+.card .fileCheck {
+  display: none;
+  position: absolute;
+  z-index: 4;
+  inset: 3px auto auto 3px;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  scroll-margin-block: 56px;
+}
+.fileCheck span {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--sub);
+  border-radius: 5px;
+  background: var(--rail);
+  box-shadow: 0 1px 5px #0005;
+}
+.fileCheck svg {
+  visibility: hidden;
+  stroke-width: 2.6;
+}
+.selected .fileCheck span {
+  background: var(--primary);
+  border-color: var(--light);
+}
+.selected .fileCheck svg {
+  visibility: visible;
+}
+.selecting .fileCheck,
+.grid .card:hover .fileCheck:enabled {
+  display: inline-flex;
+}
+.grid .card:hover:has(.fileCheck:enabled) .overType,
+.selecting .overType,
+.selecting .cardActions {
+  visibility: hidden;
+}
+.selecting .card:has(.fileCheck:enabled) {
+  cursor: pointer;
+}
+.selecting .card:has(.fileCheck:disabled) {
+  opacity: 0.6;
+}
+.selecting .card:hover .fileCheck:enabled span {
+  border-color: var(--txt);
+}
+.grid.selecting .selected .poster {
+  border-color: var(--light);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.grid.selecting .selected .poster::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgb(50 62 168 / 16%);
+  box-shadow: inset 0 0 0 2px var(--light);
+}
+.list.selecting .card {
+  padding-left: 42px;
+}
+.list.selecting .fileCheck {
+  top: calc(50% - 17px);
+}
+.list.selecting .card.selected {
+  background: var(--tint);
+  box-shadow: inset 3px 0 var(--light);
+}
+@media (max-width: 1050px) {
+  .toolbar .selectMedia {
+    padding-inline: 5px;
+    gap: 4px;
   }
 }
 .mediaGrid {
@@ -2012,6 +2121,12 @@ button.liked:hover {
   max-width: min(18vw, 220px);
   margin-left: auto;
 }
+.toolbar > .selectMedia {
+  margin-left: auto;
+}
+.toolbar > .selectionBar + .gamePicker {
+  margin-left: 0;
+}
 .toolbar > .gamePicker + .sort {
   margin-left: 0;
 }
@@ -2292,6 +2407,54 @@ dialog option {
   width: min(450px, 92vw);
   border-color: var(--line2);
   scroll-padding-bottom: 72px;
+}
+#modal:has(.batchPanel) {
+  width: min(500px, 92vw);
+}
+.batchPanel #deleteName,
+.batchPanel #deleteSummary {
+  color: var(--sub);
+}
+.batchFiles {
+  overflow: auto;
+  max-height: min(320px, 42vh);
+  background: var(--rail);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  user-select: text;
+}
+.batchFiles:empty {
+  display: none;
+}
+.batchFiles > div {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  align-items: center;
+}
+.batchFiles > div + div {
+  border-top: 1px solid var(--line);
+}
+.batchFiles svg {
+  flex: none;
+  color: var(--light);
+}
+.batchFiles strong,
+.batchFiles small {
+  display: block;
+  white-space: pre-wrap;
+}
+.batchFiles small {
+  margin-top: 2px;
+  color: var(--muted);
+}
+.batchPanel .deleteFoot {
+  align-items: center;
+}
+.batchPanel #deleteSummary {
+  margin-right: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .deletePanel {
   display: flex;

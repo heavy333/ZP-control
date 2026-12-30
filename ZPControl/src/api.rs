@@ -272,7 +272,7 @@ impl Api {
             .unwrap_or_default();
         Ok(
             json!({"id":format!("r-{id}"),"remoteId":id,"cloud":true,"name":f["originalName"].as_str().unwrap_or(name),
-        "game":game,"stored":name,"type":f["type"],"size":f["size"],"favorite":f["favorite"],"created":f["createdAt"],
+        "game":game,"stored":name,"type":f["type"],"size":f["size"],"favorite":f["favorite"],"created":f["createdAt"],"pending":f["pending"]==true,
         "thumb":f["thumbnail"]["path"],"views":f["views"],"limited":f["password"]==true||f["maxViews"].as_u64().unwrap_or(0)>0,
         "url":url,"raw":raw}),
         )
@@ -339,13 +339,18 @@ impl Api {
     pub(crate) fn video_for_delete(&self, id: &str, scope: &str) -> Result<Value> {
         let account = self.identity().context("Reconnect the original Zipline account.")?;
         ensure!(format!("{}|{}", self.server, account.id) == scope, "Zipline account changed.");
+        let file = self.file_for_delete(id, &account.id)?;
+        ensure!(text(&file, "type")?.starts_with("video/"), "Choose a video.");
+        Ok(file)
+    }
+
+    pub(crate) fn file_for_delete(&self, id: &str, owner: &str) -> Result<Value> {
         let file = parse(self.get(&format!("user/files/{}", part(id)?)).send()?)?;
         ensure!(
             file["id"] == id
-                && text(&file, "type")?.starts_with("video/")
                 && file["pending"] != true
-                && file.get("userId").is_none_or(|owner| owner == account.id.as_str()),
-            "Could not verify this Zipline video. Refresh Cloud."
+                && file.get("userId").is_none_or(|value| value == owner),
+            "Could not verify this Zipline file. Refresh Library."
         );
         self.format(&file)
     }

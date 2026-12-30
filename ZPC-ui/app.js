@@ -656,7 +656,7 @@ function modal(name, body, classes = "") {
   d.innerHTML = body;
   if (name === "delete") {
     d.setAttribute("aria-labelledby", "deleteTitle");
-    d.setAttribute("aria-describedby", "deleteName deleteSummary deleteLocations");
+    d.setAttribute("aria-describedby", deleteReview?.batch ? "deleteName" : "deleteName deleteSummary deleteLocations");
   }
   if (!d.open) d.showModal();
   d.scrollTop = 0;
@@ -1138,7 +1138,7 @@ function card(f) {
     <span class="metaCol metaSize row">${layout === "list" ? `<span class="truncate">${sizeMeta}</span>${recording}` : sizeMeta}</span>
     <span class="metaCol metaDate">${esc(when(f.created))}</span>
     <span class="metaCol metaStatus"><span class="statusBadge ${statusCls}">${statusText}</span></span>
-    <div class="row cardActions">${actions}</div></div></article>`;
+    <div class="row cardActions">${actions}</div></div>${mediaSelection.check(f)}</article>`;
 }
 function pageTitle(name, extra = "", count = null) {
   return `<div class="pageTop"><h1>${esc(name)}</h1>${count !== null ? `<span class="count">${Number(count).toLocaleString()}</span>` : ""}<div class="spacer"></div>${extra}</div>`;
@@ -1313,7 +1313,7 @@ function library() {
     if (focusSelector) $("#page " + focusSelector)?.focus();
     return;
   }
-  const actions = `<div class="toolbar${tab === "library" ? " libraryBar" : ""}">${filters}<div class="spacer"></div>${tab === "compress" ? "" : gamePicker()}
+  const actions = `<div class="toolbar${tab === "library" ? " libraryBar" : ""}">${filters}<div class="spacer"></div>${mediaSelection.tools()}${tab === "compress" ? "" : gamePicker()}
   ${select(
     "sort",
     [
@@ -1378,6 +1378,7 @@ function library() {
       : blank) +
     footer;
   if (records.length) mountPosters();
+  mediaSelection.sync();
   if (focusSelector) $("#page " + focusSelector)?.focus();
 }
 function visibleRecords(base) {
@@ -1703,6 +1704,7 @@ async function refreshStats() {
 function navigate(id, preserveCaptureDraft = true) {
   endShortcut();
   if (!labels[id]) return;
+  mediaSelection.reset();
   const remoteFav = id === "favorites" && connected();
   if (preserveCaptureDraft && tab === "capture" && $("#source")) rememberCaptureForm();
   if (tab === "capture" && id !== "capture") window.ZipMic.dispose();
@@ -5498,6 +5500,7 @@ function preserveActionFocus(target) {
   };
 }
 function resetCloudAccount() {
+  mediaSelection.reset();
   abandonDeletionScroll();
   pendingJobs = pendingLibrary = null;
   pendingUpload = false;
@@ -5690,8 +5693,18 @@ async function action(key, id, target) {
     }
     case "download":
       return call("download", id);
+    case "selectMedia":
+      return mediaSelection.start();
+    case "selectAll":
+      return mediaSelection.toggleAll();
+    case "exitSelection":
+      return mediaSelection.exit(true);
+    case "deleteSelected":
+      return mediaSelection.review();
+    case "stopDeletion":
+      return mediaSelection.stop(target);
     case "confirmDelete":
-      return confirmDelete(target);
+      return deleteReview?.batch ? mediaSelection.confirm(target) : confirmDelete(target);
     case "delete":
     case "remove": {
       if (!target?.isConnected || !target.deleteSelection || deleteReview || deleteBusy || $("#modal").open) return;
@@ -5916,20 +5929,25 @@ function receive(kind, v) {
       }
       break;
     }
+    case "deleteProgress":
+      return mediaSelection.progress(v);
     case "jobs": {
       S.jobs = v;
       updateTransferNav();
       if (tab === "transfers") transfers();
       // Job progress updates can arrive several times a second. Keep hover playback intact.
       if (["library", "favorites", "compress"].includes(tab)) {
+        let changed = false;
         for (const el of $$(".card .clipProcessing")) {
           const busy = processingJob(el.closest(".card").dataset.file);
           if (el.hidden === busy) {
+            changed = true;
             el.hidden = !busy;
             if (busy) el.parentElement.setAttribute("aria-busy", "true");
             else el.parentElement.removeAttribute("aria-busy");
           }
         }
+        if (changed) mediaSelection.sync(true);
       }
       break;
     }
@@ -6018,18 +6036,19 @@ document.addEventListener("click", (e) => {
   const target = e.target.closest("button[data-act]");
   if (!e.target.closest(".gamePicker")) closeGames();
   popupHide();
+  if (mediaSelection.click(e)) return;
   if (!target || target.disabled) return;
   if (target.dataset.act === "account" && target.id !== "add" && !edit) restore = null;
   go(() => action(target.dataset.act, target.dataset.id || "", target));
 });
 document.addEventListener("keydown", (e) => {
   if (deleteReview && e.key === "Tab") {
-    const controls = $$("#modal button:enabled, #modal summary");
+    const controls = $$("#modal button:enabled, #modal summary, #modal .batchFiles[tabindex]");
     const index = controls.indexOf(document.activeElement);
     e.preventDefault();
     const next = index < 0 ? $("#cancelDelete")
       : controls[(index + (e.shiftKey ? -1 : 1) + controls.length) % controls.length];
-    next.focus();
+    next?.focus();
     return;
   }
   if (e.key === "Escape" && $("#gameMenu:not([hidden])")) {
@@ -6055,6 +6074,7 @@ document.addEventListener("keydown", (e) => {
     go(() => moveViewer(e.key === "ArrowLeft" ? -1 : 1));
     return;
   }
+  if (mediaSelection.keydown(e)) return;
   if (e.key === "Escape") {
     popupHide();
     closeModal();
@@ -6142,6 +6162,7 @@ $("#modal").addEventListener("cancel", (e) => {
   closeModal();
 });
 $("#query").addEventListener("input", () => {
+  mediaSelection.exit();
   clearTimeout(searchTimer);
   abandonDeletionScroll();
   cloudPage = 1;
@@ -6175,6 +6196,7 @@ function endHover() {
     if (
       !card ||
       card === hoverCard ||
+      mediaSelection.active() ||
       deleteBusy ||
       !S?.settings.hover ||
       tab === "cloud" ||

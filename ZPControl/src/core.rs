@@ -28,6 +28,8 @@ use uuid::Uuid;
 mod cloud_edit;
 #[path = "local_index.rs"]
 mod local_index;
+#[path = "batch_delete.rs"]
+mod batch_delete;
 
 pub fn uid() -> String {
     Uuid::new_v4().simple().to_string()
@@ -136,10 +138,17 @@ struct VideoTargets {
 struct PendingDelete {
     token: String,
     expires: Instant,
-    id: String,
-    cloud: bool,
-    copies: Option<String>,
-    target: DeleteTarget,
+    action: ReviewedDelete,
+}
+
+enum ReviewedDelete {
+    Single {
+        id: String,
+        cloud: bool,
+        copies: Option<String>,
+        target: DeleteTarget,
+    },
+    Batch(batch_delete::Batch),
 }
 
 #[derive(PartialEq)]
@@ -331,19 +340,19 @@ impl State {
 }
 
 impl Item {
-    fn verify_video(&self, file: &fs::File) -> Result<String> {
+    fn verify_media(&self, file: &fs::File) -> Result<String> {
         for path in self.file.ancestors() {
             let meta = path.symlink_metadata()?;
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                ensure!(meta.file_attributes() & 0x400 == 0, "Video path contains a reparse point.");
+                ensure!(meta.file_attributes() & 0x400 == 0, "File path contains a reparse point.");
             }
-            ensure!(if path == self.file { meta.is_file() } else { meta.is_dir() }, "Unsafe video path.");
+            ensure!(if path == self.file { meta.is_file() } else { meta.is_dir() }, "Unsafe file path.");
         }
         let identity = crate::jobs::saved_identity(file, self.size, self.created)?;
         ensure!(self.file_identity.as_ref().is_none_or(|saved| saved == &identity),
-            "This video has been replaced. Reimport it and check the new file.");
+            "This file has been replaced. Reimport it and check the new file.");
         Ok(identity)
     }
 }
@@ -361,6 +370,7 @@ pub struct Core {
     pub api: Mutex<Option<Api>>,
     pub cloud: Mutex<HashMap<String, Value>>,
     pending_delete: Mutex<Option<PendingDelete>>,
+    deleting: Mutex<Option<(String, Cancel)>>,
     pub(crate) edits: cloud_edit::Edits,
     pub tools: Tools,
     pub home: PathBuf,
@@ -604,6 +614,7 @@ impl Core {
             api: Mutex::new(api),
             cloud: Default::default(),
             pending_delete: Default::default(),
+            deleting: Default::default(),
             edits: Default::default(),
             tools,
             home,
@@ -742,7 +753,7 @@ impl Core {
                 continue;
             }
             let created = ms(m.modified()?);
-            let file_identity = if kind.starts_with("video/") {
+            let file_identity = if is_media(&kind) {
                 fs::File::open(&file).ok()
                     .and_then(|f| crate::jobs::saved_identity(&f, m.len(), created).ok())
             } else {
@@ -1013,6 +1024,9 @@ impl Core {
         *state = updated;
         *conn = next_api;
         self.pending_delete.lock().take();
+        if let Some((_, cancel)) = self.deleting.lock().as_ref() {
+            cancel.store(true, Ordering::Release);
+        }
         self.cloud.lock().clear();
         self.clear_edits();
         Ok(())
@@ -1268,7 +1282,7 @@ impl Core {
         };
         let identity = targets.local.as_ref().map(|item| {
             let file = fs::File::open(&item.file).context("Cannot open this video. Check the path and try again.")?;
-            item.verify_video(&file)
+            item.verify_media(&file)
         }).transpose()?;
         Ok(DeleteTarget::Video { targets: Box::new(targets), identity, remote })
     }
@@ -1316,8 +1330,10 @@ impl Core {
         }
         if let Some(token) = token {
             *self.pending_delete.lock() = Some(PendingDelete {
-                token, expires: Instant::now() + Duration::from_secs(120), id: id.into(), cloud,
-                copies: copies.map(str::to_owned), target,
+                token, expires: Instant::now() + Duration::from_secs(120),
+                action: ReviewedDelete::Single {
+                    id: id.into(), cloud, copies: copies.map(str::to_owned), target,
+                },
             });
         }
         Ok(review)
@@ -1327,27 +1343,34 @@ impl Core {
         self.pending_delete.lock().take_if(|pending| token.as_str() == Some(pending.token.as_str()))
     }
 
-    fn confirmed_delete(&self, v: &Value, video: bool) -> Result<DeleteTarget> {
+    fn take_confirmation(&self, v: &Value) -> Result<ReviewedDelete> {
         // Consume a matching token even when validation fails or a request
         // times out. A delayed cancellation cannot revoke a newer review.
         let pending = self.take_delete(&v["token"]).context("Review and confirm deletion again.")?;
         ensure!(v["confirmed"] == true, "Confirm deletion.");
         ensure!(Instant::now() < pending.expires, "Confirmation expired. Review deletion again.");
+        Ok(pending.action)
+    }
+
+    fn confirmed_delete(&self, v: &Value, video: bool) -> Result<DeleteTarget> {
+        let ReviewedDelete::Single { id, cloud, copies, target } = self.take_confirmation(v)? else {
+            bail!("Review the single file again.");
+        };
         // The cloud-only change command doesn't normally carry a cloud flag.
-        let location_matches = v.get("cloud").map_or(!video, |value| value.as_bool() == Some(pending.cloud));
-        ensure!(location_matches && v["id"] == pending.id
-            && matches!(pending.target, DeleteTarget::Video { .. }) == video
+        let location_matches = v.get("cloud").map_or(!video, |value| value.as_bool() == Some(cloud));
+        ensure!(location_matches && v["id"] == id
+            && matches!(target, DeleteTarget::Video { .. }) == video
             && v.get("video").is_none_or(|value| value.as_bool() == Some(video)),
             "Selection changed. Review deletion again.");
         if video {
-            let DeleteTarget::Video { targets, .. } = &pending.target else {
+            let DeleteTarget::Video { targets, .. } = &target else {
                 bail!("Select a video.");
             };
-            ensure!(copies_match(targets, pending.copies.as_deref(), delete_copies(v)?),
+            ensure!(copies_match(targets, copies.as_deref(), delete_copies(v)?),
                 "Copy selection changed. Review deletion again.");
         }
-        let current = self.delete_target(&pending.id, pending.cloud, video)?;
-        ensure!(current == pending.target, "File changed. Review deletion again.");
+        let current = self.delete_target(&id, cloud, video)?;
+        ensure!(current == target, "File changed. Review deletion again.");
         Ok(current)
     }
 
@@ -1379,7 +1402,7 @@ impl Core {
                 crate::api::pin_clip(&item.file)
                     .context("Cannot lock this video. Check the path, close other players and try again.")?
             };
-            let identity = item.verify_video(&file)?;
+            let identity = item.verify_media(&file)?;
             ensure!(reviewed.as_ref() == Some(&identity), "Video changed. Review deletion again.");
             Some((file, identity))
         } else {
@@ -1391,7 +1414,7 @@ impl Core {
             ensure!(!self.closing.load(Ordering::Acquire)
                 && state.video_targets(id, row.as_ref())? == targets, "Video changed. Try again.");
             if let (Some(item), Some((file, identity))) = (&targets.local, &pin) {
-                ensure!(item.verify_video(file)? == *identity, "Video changed. Try again.");
+                ensure!(item.verify_media(file)? == *identity, "Video changed. Try again.");
             }
             self.write_library(&serde_json::to_vec(&*state)?)?;
         }
@@ -1423,7 +1446,7 @@ impl Core {
             }
             if let (Some(item), Some((file, identity))) = (&targets.local, pin) {
                 let remove = (|| -> Result<()> {
-                    ensure!(unchanged && item.verify_video(&file)? == identity, "Video changed.");
+                    ensure!(unchanged && item.verify_media(&file)? == identity, "Video changed.");
                     crate::api::remove_verified_clip(file)?;
                     ensure!(!item.file.try_exists()?, "File still present.");
                     Ok(())
@@ -1500,8 +1523,15 @@ impl Core {
                 Ok(result)
             }
             "prepareDelete" => self.prepare_delete(&v),
+            "prepareDeleteBatch" => self.prepare_delete_batch(&v),
+            "deleteBatch" => self.delete_batch(&v),
             "cancelDelete" => {
                 self.take_delete(&v["token"]);
+                if let Some((token, cancel)) = self.deleting.lock().as_ref() {
+                    if v["token"] == *token {
+                        cancel.store(true, Ordering::Release);
+                    }
+                }
                 Ok(Value::Null)
             }
             "deleteVideo" => self.delete_video(&v),
@@ -1943,7 +1973,7 @@ fn limit_range(range: Option<&str>) -> Result<String> {
 mod tests {
     use super::*;
     use std::path::Path;
-    fn app(dir: &Path) -> Result<Arc<Core>> {
+    pub(super) fn app(dir: &Path) -> Result<Arc<Core>> {
         Core::new(
             dir.join("data"),
             dir.join("videos"),
@@ -2589,13 +2619,15 @@ mod tests {
             let token = uid();
             *core.pending_delete.lock() = Some(PendingDelete {
                 token: token.clone(), expires: Instant::now() + Duration::from_secs(120),
-                id: id.clone(), cloud: false, copies: Some("local".into()),
-                target: DeleteTarget::Video {
-                    targets: Box::new(VideoTargets {
-                        scope: String::new(), local: Some(item.clone()),
-                        remote: Some("abc".into()), compare_bytes: false,
-                    }),
-                    identity: None, remote: None,
+                action: ReviewedDelete::Single {
+                    id: id.clone(), cloud: false, copies: Some("local".into()),
+                    target: DeleteTarget::Video {
+                        targets: Box::new(VideoTargets {
+                            scope: String::new(), local: Some(item.clone()),
+                            remote: Some("abc".into()), compare_bytes: false,
+                        }),
+                        identity: None, remote: None,
+                    },
                 },
             });
             let mut commit = json!({"id":id,"cloud":false,"video":true,"confirmed":true,"token":token});
@@ -2666,7 +2698,7 @@ mod tests {
         fs::File::options().write(true).open(&path)?.set_modified(original.metadata()?.modified()?)?;
         // The legacy row still matches size and time. Only the identity captured
         // for the dialog distinguishes the new file at the same path.
-        core.data.lock().library[0].verify_video(&fs::File::open(&path)?)?;
+        core.data.lock().library[0].verify_media(&fs::File::open(&path)?)?;
         assert!(core.confirmed_delete(&commit, true).is_err());
         assert_eq!(fs::read(path)?, b"second");
         assert_eq!(fs::read(original)?, b"source");
@@ -2725,12 +2757,12 @@ mod tests {
         core.cloud.lock().insert("r-abc".into(), json!({"id":"r-abc","type":"video/mp4"}));
         assert!(core.handle("change", json!({"id":"r-abc","op":"delete","confirmed":true})).is_err());
         assert!(item.file_identity.is_some());
-        item.verify_video(&fs::File::open(&path)?)?;
+        item.verify_media(&fs::File::open(&path)?)?;
         let original = d.path().join("old.mp4");
         fs::rename(&path, &original)?;
         fs::write(&path, b"second")?;
         fs::File::options().write(true).open(&path)?.set_modified(original.metadata()?.modified()?)?;
-        assert!(item.verify_video(&fs::File::open(&path)?).is_err());
+        assert!(item.verify_media(&fs::File::open(&path)?).is_err());
         let mut data = core.data.lock();
         data.library[0].share = Some(("https://example.test|owner".into(), Remote {
             id: "abc".into(), name: "Session.mp4".into(), kind: "video/mp4".into(),

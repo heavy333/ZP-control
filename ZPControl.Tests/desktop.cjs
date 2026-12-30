@@ -64,7 +64,7 @@ let id = 0,
   sourcePresentAtDelete = false,
   requestCount = 0,
   uploads = [],
-  gameFiles = [],
+  gameFiles = [], pausedRead,
   coverRequests = 0,
   retry = false,
   partNo = 0;
@@ -166,6 +166,7 @@ async function fixture() {
     }
     if (/^\/api\/user\/files\/scroll-\d+$/.test(r)) {
       const key = r.slice(r.lastIndexOf("/") + 1);
+      if (key === "scroll-6" && req.method === "GET" && pausedRead) await pausedRead.promise;
       const index = gameFiles.findIndex((file) => file.id === key);
       if (index < 0) return reply({ error: "missing synthetic file" }, 404);
       if (req.method === "DELETE") {
@@ -291,6 +292,8 @@ async function start() {
     const url = new URL(r.request().url()),
       p = url.pathname;
     if (url.hostname !== "zipline.localhost") return r.abort();
+    if (/^\/media\/cover\/r-scroll-\d+$/.test(p))
+      return r.fulfill({ contentType: "image/png", path: path.resolve(ui, "../resources/mark.png") });
     if (p === "/media/cover/r-file-id") {
       coverRequests++;
       return r.fulfill({ contentType: "image/png", headers: { "cache-control": "no-store" },
@@ -355,6 +358,7 @@ async function start() {
         (a.op === "change" && a.value.op === "delete"))
       deleteRequests.push([a.op, a.value]);
     const r = await send(a.op, a.value);
+    if (a.op === "cancelDelete") pausedRead?.resolve();
     if (a.op === "prepareDelete") deletePlan = r.data;
     return { ...r, id: a.id };
   });
@@ -1977,6 +1981,98 @@ async function start() {
     gameFiles = [];
   }
   console.log("Cloud Games, original names, pagination and filtered viewer navigation passed");
+
+  // Track only fixture IDs. A reviewed batch must not grow when the page
+  // changes, nor delete a file whose identity changed after the review.
+  const testSelection = async () => {
+    const row = (n) => $('.card[data-file="r-scroll-' + n + '"]');
+    const chosen = () => $(".card.selected").count();
+    const removed = () => calls.slice(before).filter((line) => line.startsWith("DELETE "));
+    const before = calls.length;
+    const types = ["video/mp4", "image/png", "audio/wav"];
+    gameFiles = Array.from({ length: 62 }, (_, n) => ({
+      id: "scroll-" + n, type: types[n % 3], originalName: "Batch sample " + n,
+      name: n + "." + types[n % 3].split("/")[1],
+      createdAt: new Date(Date.UTC(2026, 11, 1, 0, 0, -n)).toISOString(),
+      size: n + 200, views: 0, favorite: false,
+    }));
+    try {
+      await $("#query").fill("Batch sample");
+      await page.waitForFunction(() => cloud.total === 62 && !loadingPages.size);
+      await row(0).waitFor();
+      const mounted = await row(0).locator(".poster").elementHandle();
+      await row(0).locator(".poster").click({ modifiers: ["Control"] });
+      await row(3).click({ modifiers: ["Shift"] });
+      assert.equal(await chosen(), 4);
+      assert(await mounted.evaluate((el) => el.isConnected));
+      assert.equal(await button("selectAll").innerText(), "Select page");
+      await page.keyboard.press("Control+a");
+      assert.equal(await chosen(), 60);
+      await page.keyboard.press("Delete");
+      await $("#confirmDelete:enabled").waitFor();
+      assert.equal(await $(".batchFiles [role=listitem]").count(), 60);
+      assert.match(await $("#deleteTitle").innerText(), /60 files from Zipline/);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "cancelDelete");
+      await page.keyboard.press("Escape");
+      assert.equal(await chosen(), 60);
+      assert.deepEqual(removed(), []);
+      await button("next").click();
+      await row(61).waitFor();
+      assert.equal(await chosen(), 0);
+      assert(await button("selectMedia").isVisible());
+      await button("selectMedia").click();
+      assert(await button("deleteSelected").isDisabled());
+      await button("selectAll").click();
+      assert.equal(await chosen(), 2);
+      await button("deleteSelected").click();
+      await $("#confirmDelete:enabled").click();
+      await page.waitForFunction(() => cloudPage === 1 && !deleteBusy && cloud.total === 60);
+      assert.deepEqual(removed(), [
+        "DELETE /api/user/files/scroll-60", "DELETE /api/user/files/scroll-61",
+      ]);
+
+      await row(0).locator(".poster").click({ modifiers: ["Control"] });
+      await row(3).click({ modifiers: ["Shift"] });
+      await page.keyboard.press("Delete");
+      await $("#confirmDelete:enabled").waitFor();
+      gameFiles[2].userId = "someone-else";
+      await $("#confirmDelete").click();
+      await page.waitForFunction(() => !deleteBusy && cloud.total === 57);
+      assert.deepEqual(removed().slice(2), [0, 1, 3].map((n) => "DELETE /api/user/files/scroll-" + n));
+      assert.equal(await chosen(), 1);
+      assert.equal(await row(2).locator(".fileCheck").getAttribute("aria-checked"), "true");
+      await page.keyboard.press("Escape");
+      await $('#page [data-act="filter"][data-id="image"]').click();
+      await button("selectMedia").click();
+      await button("selectAll").click();
+      assert.equal(await chosen(), gameFiles.filter((f) => f.type === "image/png").length);
+      await button("exitSelection").click();
+      assert.equal(await chosen(), 0);
+      await $('#page [data-act="filter"][data-id="all"]').click();
+      assert.equal(removed().length, 5);
+      // Hold the second file's metadata request until Stop has reached
+      // the native worker. Only the first DELETE may reach the fixture.
+      pausedRead = Promise.withResolvers();
+      await row(5).locator(".poster").click({ modifiers: ["Control"] });
+      await row(8).click({ modifiers: ["Shift"] });
+      await button("deleteSelected").click();
+      await $("#confirmDelete:enabled").click();
+      await page.waitForFunction(() => document.querySelector("#deleteSummary")?.textContent === "1 of 4");
+      await button("stopDeletion").click();
+      await page.waitForFunction(() => !deleteBusy && cloud.total === 56);
+      assert.deepEqual(removed().slice(5), ["DELETE /api/user/files/scroll-5"]);
+      assert.equal(await chosen(), 3);
+      await button("exitSelection").click();
+    } finally {
+      pausedRead?.resolve();
+      pausedRead = null;
+      gameFiles = [];
+      await $("#query").fill("");
+      await page.waitForFunction(() => cloud.total <= 1 && !loadingPages.size);
+    }
+    console.log("Batch selection, page scope, cancellation and partial deletion passed");
+  };
+  await testSelection();
   await nav("settings");
   await button("disconnect").click();
   await page.waitForFunction(() => S.user === null);
@@ -2142,6 +2238,19 @@ async function start() {
   await waitForClip(filtered[1]);
   await page.keyboard.press("Escape");
   await $("#modal").waitFor({ state: "hidden" });
+  // A local batch reviews paths on this PC and never calls the server.
+  await button("selectMedia").click();
+  await button("selectAll").click();
+  assert.equal(await $(".card.selected").count(), clips.length);
+  await page.keyboard.press("Delete");
+  await $("#confirmDelete:enabled").waitFor();
+  assert.match(await $("#deleteTitle").innerText(), /3 files from this PC/);
+  assert.match(await $("#deleteName").innerText(), /Recycle Bin/);
+  assert.equal(await $(".batchFiles [role=listitem]").count(), clips.length);
+  await $("#cancelDelete").click();
+  await page.keyboard.press("Escape");
+  assert.equal(await $(".card.selected").count(), 0);
+  assert(fs.existsSync(input));
   await clearGame();
   assert.deepEqual((await cardIds()).sort(), saved.library.map((f) => f.id).sort());
   console.log("Local Games, highlight labels, filtered navigation and All games passed");

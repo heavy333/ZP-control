@@ -794,6 +794,7 @@ fn web_request(
             "/sequence-editor.js" => ("text/javascript", include_bytes!("../../ZPC-ui/sequence-editor.js")),
             "/sequence-bridge.js" => ("text/javascript", include_bytes!("../../ZPC-ui/sequence-bridge.js")),
             "/microphone.js" => ("text/javascript", include_bytes!("../../ZPC-ui/microphone.js")),
+            "/selection.js" => ("text/javascript", include_bytes!("../../ZPC-ui/selection.js")),
             "/app.js" => ("text/javascript", include_bytes!("../../ZPC-ui/app.js")),
             "/plan.js" => ("text/javascript", include_bytes!("../../ZPC-ui/plan.js")),
             "/icons.js" => ("text/javascript", include_bytes!("../../ZPC-ui/icons.js")),

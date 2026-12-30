@@ -38,6 +38,16 @@ When you share a single-clip edit with cleanup on, a separate confirmation expla
 
 Recent thumbnails stay in memory while the app refreshes the list. Disconnecting, switching accounts or quitting clears the preview cache.
 
+## Delete several files
+
+1. In **Library** or **On this PC**, choose **Select** and click the files you want to delete. You can also start with **Ctrl+click** or the checkbox on a thumbnail.
+2. **Shift+click** selects a range. **Ctrl+A** selects all eligible files in the filtered view. If the Library has several pages, **Select page** and **Ctrl+A** cover just the current page. Changing page, tab or filter clears the selection.
+3. Choose **Delete** or press the **Delete** key. Review the filenames and locations, then confirm. **Cancel** returns to the selection. **Escape** exits selection mode.
+
+**Library** deletes the Zipline copies and breaks their shared links. Local copies stay on disk. **On this PC** permanently deletes the selected videos, pictures and audio files from their original folders, bypassing the Recycle Bin. Zipline copies and links stay available.
+
+**Stop** cancels the remaining work. A request already sent to Zipline can still finish. If a file could not be deleted, it stays selected while it remains in view.
+
 ## Delete a video
 
 If you move or delete a file in Explorer, return to **On this PC**. ZP control removes the old entry when it can read the folder and confirm the file is gone. Your Zipline copy and shared link stay intact. If the drive or folder is offline, the entry stays until ZP control can check it again.
