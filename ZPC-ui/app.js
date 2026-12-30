@@ -1476,8 +1476,11 @@ async function requestGrid(key, page) {
   }
 }
 function deletionView() {
+  // A cached grid may render before the previous search field is cleared.
+  // That field only affects the visible files during a cloud search.
+  const query = $("#query").value.trim();
   return JSON.stringify([
-    tab, cloudPage, $("#query").value.trim(), storedSearch, selectedGame, filter,
+    tab, cloudPage, query, tab === "cloud" && query ? storedSearch : "", selectedGame, filter,
     scopeView, sort, layout, cloudFav, cloudAccount(),
   ]);
 }

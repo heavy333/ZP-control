@@ -430,7 +430,7 @@ async function start() {
   };
   const small = async () => page.setViewportSize({ width: 980, height: 645 });
   const large = async () => page.setViewportSize({ width: 1360, height: 850 });
-  const nav = async (k) => await $('[data-act="nav"][data-id="' + k + '"]').click();
+  const nav = async (k) => await $('#nav [data-act="nav"][data-id="' + k + '"]').click();
   const gameOption = (name) => $('#gameMenu [data-act="gameFilter"][data-id="' + name + '"]');
   const cardIds = () => $(".mediaGrid .card").evaluateAll((cards) => cards.map((c) => c.dataset.file));
   const clearGame = async () => {
@@ -1997,7 +1997,22 @@ async function start() {
       size: n + 200, views: 0, favorite: false,
     }));
     try {
+      // A lookup by the filename in a share link uses Zipline's second
+      // search field. Returning to a cached, unfiltered grid must clear it.
+      await button("refresh").click();
+      await page.waitForFunction(() => cloud.total >= 62 && !loadingPages.size);
+      await $("#query").fill("19.png");
+      await page.waitForFunction(() => storedSearch && cloud.total === 1);
+      await nav("library");
+      await nav("cloud");
+      await page.waitForFunction(() => !storedSearch && cloud.total >= 62 && !loadingPages.size);
+      await button("selectMedia").click();
+      assert(await button("selectAll").isVisible(), "Select works when returning from a link search");
+      await button("exitSelection").click();
+
+      const unfilteredGrid = await $(".mediaGrid").elementHandle();
       await $("#query").fill("Batch sample");
+      await page.waitForFunction((grid) => !grid.isConnected, unfilteredGrid);
       await page.waitForFunction(() => cloud.total === 62 && !loadingPages.size);
       await row(0).waitFor();
       const mounted = await row(0).locator(".poster").elementHandle();
@@ -2067,9 +2082,9 @@ async function start() {
       pausedRead?.resolve();
       pausedRead = null;
       gameFiles = [];
-      await $("#query").fill("");
-      await page.waitForFunction(() => cloud.total <= 1 && !loadingPages.size);
     }
+    await $("#query").fill("");
+    await page.waitForFunction(() => cloud.total <= 1 && !loadingPages.size);
     console.log("Batch selection, page scope, cancellation and partial deletion passed");
   };
   await testSelection();
